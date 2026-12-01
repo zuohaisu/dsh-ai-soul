@@ -5,18 +5,29 @@ on:
     tags:
       - 'v*-*'
 
+  workflow_dispatch:
+    inputs:
+      candidate_run:
+        description: 'Successful candidate run ID for this prerelease tag'
+        required: true
+        type: string
+      tested_sha512:
+        description: 'SHA-512 of the tarball verified in DSH Web'
+        required: true
+        type: string
+
 permissions:
   contents: read
-  id-token: write
 
 jobs:
-  publish:
+  candidate:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout tagged source
         uses: actions/checkout@v6
 
-      - name: Set up Node.js for npm Trusted Publishing
+      - name: Set up Node.js for packaging
         uses: actions/setup-node@v6
         with:
           node-version: '24'
@@ -49,11 +60,63 @@ jobs:
           npm_version="$(npm --version)"
           node -e "const [a,b,c]=process.argv[1].split('.').map(Number); if (a < 11 || (a === 11 && (b < 5 || (b === 5 && c < 1)))) process.exit(1)" "${npm_version}"
 
-      - name: Verify package and tests
-        run: npm run check
+      - name: Pack candidate
+        run: |
+          mkdir candidate
+          npm pack --pack-destination candidate
+          shasum -a 512 candidate/*.tgz >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Inspect publish artifact
-        run: npm pack --dry-run
+      - name: Save installable candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-${{ github.sha }}
+          path: candidate/*.tgz
+          if-no-files-found: error
 
-      - name: Publish prerelease with Trusted Publishing
-        run: npm publish --tag next --access public
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'tag' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - name: Verify candidate source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.candidate_run }}
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" > candidate-run.json
+          node --input-type=commonjs -e '
+            const run = require("./candidate-run.json");
+            const valid = run.event === "push" && run.conclusion === "success" &&
+              run.path === ".github/workflows/publish-npm.yml" &&
+              run.head_sha === process.env.GITHUB_SHA && run.head_branch === process.env.GITHUB_REF_NAME;
+            if (!valid) throw new Error("Candidate run does not match this prerelease tag");
+          '
+
+      - name: Download tested candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: candidate-${{ github.sha }}
+          run-id: ${{ inputs.candidate_run }}
+          github-token: ${{ github.token }}
+          path: candidate
+
+      - name: Verify tested tarball
+        env:
+          TESTED_SHA512: ${{ inputs.tested_sha512 }}
+        run: |
+          [[ "$TESTED_SHA512" =~ ^[0-9a-f]{128}$ ]]
+          printf '%s  %s\n' "$TESTED_SHA512" "candidate/dsh-ai-soul-${GITHUB_REF_NAME#v}.tgz" | shasum -a 512 --check
+
+      - name: Set up Node.js for npm Trusted Publishing
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+
+      - name: Publish tested prerelease with Trusted Publishing
+        run: npm publish "./candidate/dsh-ai-soul-${GITHUB_REF_NAME#v}.tgz" --tag next --access public

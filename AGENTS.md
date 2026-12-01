@@ -15,7 +15,7 @@
 - **修改已有行为或修复回归**：读 [LESSONS](LESSONS.md) 中与改动匹配的条目，沿出处找到测试和失败路径。需要追溯决策时再读相关历史。
 - **准备验证与交接**：按 [QA](QA.md) 选择检查，并把本次结果写入原 PR。Issue 记录范围、待决事项与交付链接。
 
-本项目是 DeepSeek Harness 的持久 Soul 层。根目录的 [package.json](package.json) 定义 ESM 包、Node.js ≥20、命令与发包内容。CI 使用 Node 24。依赖以 package.json 为准，新增锁文件须经明确批准。远端默认基线通常为 main，交付前核实。[预发布工作流](.github/workflows/publish-npm.yml) 由匹配的预发布标签触发，验证版本后向 npm 的 next 标签发布；打标签和发布各须得到相应授权。
+本项目是 DeepSeek Harness 的持久 Soul 层。根目录的 [package.json](package.json) 定义 ESM 包、Node.js ≥20、命令与发包内容。CI 使用 Node 24。依赖以 package.json 为准，新增锁文件须经明确批准。远端默认基线通常为 main，交付前核实。[预发布工作流](.github/workflows/publish-npm.yml) 由匹配的预发布标签触发，验证版本并生成候选包；owner 按 [QA](QA.md#预发布候选包) 完成 Web 验收后手动发布该包到 npm 的 next 标签；打标签和发布各须得到相应授权。
 
 ## 2. 交付与批准
 

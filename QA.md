@@ -32,3 +32,12 @@ check 对声明的入口做语法检查并运行 Node 测试。暂存后用 `git
 单元测试说明代码在给定输入下的行为；合成记录可验证证据格式和判定逻辑。preflight 报告指定 profile 的配置及就绪检查。若验收涉及真实 DSH，要按协议分别观察插件激活、应用 surface 可用及新会话中模型可见的 Soul 上下文。选择性成长另需正反交互、独立审查、持久变化和下一轮实际表现。只声明本次观察到的层级。[真实宿主验证](docs/runtime-verification.md) · [选择性成长协议](docs/selective-growth-runtime-proof.md)
 
 在原 PR 正文维护受检 base/head、环境、验收映射、命令与真实结果；发现写复现条件、预期、实际、影响及修复后回归。每项区分通过、失败、跳过和证据不足，说明原因与残余风险。推送后跟踪当前 head 对应的 PR CI 至终态，记录检查链接；head 更新后重新核对。Issue 留验收结论和交付链接。
+
+## 预发布候选包
+
+1. 合并前确认最新 PR 提交的 CI 已通过。若 base 已有影响相同功能的变更，先同步并复验。预发布使用已合并且通过检查的代码，owner 授权打与包版本一致的预发布标签。
+2. 打开该标签的 Publish npm prerelease 运行，下载并解压 candidate 制品。记录运行 ID、提交、目标 DSH Web 版本与本地 tgz 的 SHA-512（macOS 可用 `shasum -a 512 <包路径>`），与运行摘要比对。
+3. 在隔离的 Web profile 安装这个 tgz，创建合成 Soul 并重启。确认 ai-soul 初始化成功，从 Web 分别执行 `/soul-status`、`/soul-context`、`/soul-review list`，记录结果。#427 的目标宿主为 0.2.1-rc.2。任一步失败或缺证时暂停发布。
+4. owner 授权发布后，使用同一标签执行 `gh workflow run publish-npm.yml --ref <标签> -f candidate_run=<运行ID> -f tested_sha512=<实测摘要>`。工作流核对来源与摘要，发布下载的 tgz 到 npm next。制品过期或修复代码后需重新生成并验收候选包。
+
+修改预发布工作流时，运行 `ruby .github/tests/prerelease_test.rb` 验证候选包来源和摘要的通过与拒绝路径。

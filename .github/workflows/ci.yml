@@ -2,21 +2,17 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, reopened, synchronize]
     paths-ignore:
       - 'AGENTS.md'
       - 'docs/evolution/**'
       - 'docs/decisions/**'
       - 'docs/knowledge/**'
       - 'docs/architecture/ai-native-mind.md'
-  push:
-    branches:
-      - main
-    paths-ignore:
-      - 'AGENTS.md'
-      - 'docs/evolution/**'
-      - 'docs/decisions/**'
-      - 'docs/knowledge/**'
-      - 'docs/architecture/ai-native-mind.md'
+
+concurrency:
+  group: pr-ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
