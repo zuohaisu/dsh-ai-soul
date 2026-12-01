@@ -5,6 +5,10 @@
 > Owner: `zuohaisu`
 > Supersedes: the abandoned GitHub Wiki direction discussed on 2026-09-06 and any later wording that implies Wiki is a canonical project knowledge layer.
 
+## Roadmap publication update · 2026-12-01
+
+The owner approved a GitHub Wiki summary of the DSH plugin roadmap. The [repository roadmap](../../ROADMAP.md) holds the milestone definitions, status and acceptance evidence. The [Wiki homepage](https://github.com/zuohaisu/dsh-ai-soul/wiki) gives readers a short overview and directs them to the repository for acceptance evidence. This exception covers publication of the plugin roadmap. The September decision below records the original scope and rationale.
+
 ## Decision
 
 `dsh-ai-soul` uses the **GitHub repository itself as the single source of truth for both code and project documentation**.
