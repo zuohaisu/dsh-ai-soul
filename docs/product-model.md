@@ -191,6 +191,10 @@ Samuel-specific identity evidence, archaeology, continuity experiments, and Cust
 
 The architecture remains general only if the same evidence/claims/provenance pipeline works for a different user's existing partner and for external evidence added to an already-existing Soul.
 
+## Explicit synthetic Self Runtime mode
+
+Ordinary Soul profiles still follow the lifecycle above. In the isolated [#426](https://github.com/zuohaisu/dsh-ai-soul/issues/426) profile an already-authorized synthetic individual has its own canonical Self Runtime state; it is not a Soul Store migration or a second writer. The [environment selection decision](decisions/2026-11-26-dsh-environment-individual-selection.md) describes the target user flow; the [engineering verification](self-runtime-dsh.md) distinguishes current support from that flow. Neither mode changes ownership of Samuel’s material.
+
 ## Product principles
 
 Installing `dsh-ai-soul` does not give a user Samuel and should not claim to give them an already-finished partner.

@@ -31,6 +31,10 @@ Experience / Runtime Events
       Soul Store
 ```
 
+## Explicit synthetic DSH profiles
+
+The ordinary profile follows the architecture above. An explicitly enabled synthetic profile instead uses the same plugin entry point and a DSH adapter to the installed Self Runtime SDK. Self Runtime is the only canonical writer for that individual; the adapter does not load legacy Soul Core state or run its governance path. DSH retains the original transcript. The [boundary decision](adr/0001-explicit-self-runtime-profile.md) and [operator verification](self-runtime-dsh.md) describe the experimental scope.
+
 ## Core principles
 
 ### 1. Model independence

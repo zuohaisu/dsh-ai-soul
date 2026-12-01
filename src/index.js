@@ -17,6 +17,7 @@ import { createDshGovernanceConsumer } from './adapters/governance-consumer.js'
 import { registerDshGovernanceCommand } from './adapters/governance-command.js'
 import { processDshHumanInteraction } from './adapters/interaction-processing.js'
 import { deriveDshInteractionRecallKey } from './adapters/request-memory-selector.js'
+import { applySelfRuntime } from './adapters/self-runtime.js'
 import { registerDshSoulContextCommand } from './adapters/soul-context-command.js'
 import { registerDshSoulStatusCommand } from './adapters/soul-status-command.js'
 
@@ -121,6 +122,8 @@ export async function apply(ctx, rawConfig = {}) {
   if (!ctx) throw new TypeError('dsh-ai-soul runtime error: DSH context is required')
   if (!ctx.systemPrompt?.context) throw new TypeError('dsh-ai-soul runtime error: required DSH systemPrompt service is unavailable')
   if (typeof ctx.on !== 'function' || typeof ctx.emit !== 'function') throw new TypeError('dsh-ai-soul runtime error: required DSH event API is unavailable')
+
+  if (Object.hasOwn(rawConfig, 'selfRuntime')) return applySelfRuntime(ctx, rawConfig)
 
   const config = validateConfig(rawConfig)
   // Keep the append-only audit ledger physically detached from the canonical Soul-store
