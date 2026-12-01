@@ -1,4 +1,10 @@
-# Product Model: Genesis, Ingestion, and Exodus
+# Product model for the DSH plugin
+
+The plugin brings the Self Runtime SDK into DeepSeek Harness. The SDK integration will be accepted when a user can create or reconnect to an individual, resume after restart, and control which individual receives each conversation. The upstream self-model project owns the container, its SDK and memory governance. This repository owns the DSH entry point, session routing, delivery of context to the host and the return of events with their sources. [Plugin roadmap](../ROADMAP.md) · [Selection and session rules](decisions/2026-11-26-dsh-environment-individual-selection.md)
+
+## Scope of the published Soul prototype
+
+The sections below describe Genesis, ingestion and Exodus in the published Soul prototype, including its original design goals. Its store and command vocabulary remain relevant to users of `0.2.1-rc.1` during the transition. [Compatibility and retirement](https://github.com/zuohaisu/dsh-ai-soul/issues/431)
 
 ## Core proposition
 

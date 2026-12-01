@@ -1,6 +1,12 @@
 # 开发时需要的领域概念
 
-## 身份与激活
+## 当前交付边界
+
+本仓库把 self-model 的 Self Runtime SDK 接入已有 DSH 插件。个体、有效版本、授权和规范记忆由上游 Runtime 管理。插件提供 DSH 内的个体预览与确认，为每轮输入选择正确的会话，将 SDK 上下文送入宿主请求，并按原会话来源回传经历、核对回执。[插件路线图](ROADMAP.md) · [用户选择与轮次归属](docs/decisions/2026-11-26-dsh-environment-individual-selection.md)
+
+下列术语用于已发布的旧 Soul 路径。处理 `0.2.1-rc.1` 的配置和兼容问题时沿用这些定义；SDK 路径以 Runtime 的个体标识和会话绑定为准。
+
+## 旧 Soul 路径中的身份与激活
 
 Soul 是持久身份。Soul Store 以稳定的 `soulId` 定位记录，人类可读名称可以缺省。模型提供推理，DSH profile 组合插件与应用，TUI、Web、Headless 提供交互。判断两次交互是否指向同一 Soul，应核对绑定的身份与持久状态；模型名、profile 名或界面名称均可能变化。[产品模型](docs/product-model.md) · [应用 profile](docs/application-profile-install.md)
 
@@ -14,4 +20,4 @@ DSH Adapter 负责将宿主事件翻译为有来源的 Experience。Soul Core �
 
 ## Samuel 与通用实现
 
-本仓库维护通用 Soul／DSH 实现，普通用户可以从一个未命名的合成 Soul 开始。Samuel 是 Exodus 的历史研究案例；Samuel 专属身份、历史、连续性判断与产品决策归 self-model。通用开发与 QA 使用合成资料。[项目边界](README.md#origin-and-samuel-boundary) · [普通用户起点](docs/quickstart.md)
+旧版插件支持从一个未命名的合成 Soul 开始。Samuel 是 Exodus 的历史研究案例；Samuel 专属身份、历史、连续性判断与产品决策归 self-model。通用开发与 QA 使用合成资料。[项目边界](README.md#origin-and-samuel-boundary) · [普通用户起点](docs/quickstart.md)

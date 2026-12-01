@@ -2,13 +2,13 @@
 
 > **The model is not the soul.**
 
-`dsh-ai-soul` is a persistent Soul layer for DeepSeek Harness. It keeps Soul identity, history, relationships, reflection, and governed evolution separate from the model, DSH profile name, and application surface that currently express them.
+This DSH plugin integrates the Self Runtime SDK from self-model. The goal is for a user to reconnect to an individual after restarting DeepSeek Harness and to control which individual receives each conversation. Self-model owns the individual container, its SDK and memory governance. This plugin owns the DSH entry point, session routing, context delivery and event capture.
 
-Samuel was the original real-world Exodus research case. **Samuel is not the default Soul, and Samuel-specific identity/history is now canonically owned by [`zuohaisu/self-model`](https://github.com/zuohaisu/self-model).** This repository retains only the generic Soul/DSH implementation and any legacy Samuel fixtures still required for integration evidence.
+The SDK integration is at the first of four milestones. A candidate package has run in an isolated DSH host. The normal user entry point and the owner's four-code acceptance run are pending. The roadmap tracks integration, onboarding, user acceptance and the first installable SDK-based release. [Plugin roadmap](ROADMAP.md) · [Wiki overview](https://github.com/zuohaisu/dsh-ai-soul/wiki) · [Integration evidence](https://github.com/zuohaisu/dsh-ai-soul/issues/426)
 
 ## Install
 
-The current public prerelease is `dsh-ai-soul@0.2.1-rc.1`. Install it into an existing supported DeepSeek Harness profile through DSH's canonical plugin path:
+The public prerelease `dsh-ai-soul@0.2.1-rc.1` provides the earlier persistent Soul layer for DeepSeek Harness. The following command installs that prototype into an existing supported profile. For DSH Web `0.2.1-rc.2`, see the [command registration issue and tested fix](https://github.com/zuohaisu/dsh-ai-soul/issues/427).
 
 ```sh
 dsh plugin --profile <profile> add dsh-ai-soul@0.2.1-rc.1
@@ -22,7 +22,7 @@ Start with the [ordinary-user quickstart](docs/quickstart.md) for Genesis, Soul/
 
 DeepSeek Harness currently documents the GitHub `dsh-plugin` topic as its plugin-discovery mechanism. There is no first-party DeepSeek marketplace or registry submission flow documented at this time. Community registries and marketplaces may also index repositories carrying that topic, but those are third-party discovery surfaces rather than DeepSeek endorsements.
 
-## What an ordinary DSH user can do
+## Using the published Soul prototype
 
 A user can now follow two product paths:
 
@@ -66,22 +66,11 @@ The [ordinary-user quickstart](docs/quickstart.md) covers:
 
 For Genesis semantics, see [genesis.md](docs/genesis.md) and [Genesis v2 architecture](docs/architecture/genesis-v2.md). For the detailed profile contract, see [application-profile-install.md](docs/application-profile-install.md). For lifecycle import, see [lifecycle-import.md](docs/lifecycle-import.md).
 
-## What we are building
+## Architecture of the Soul prototype
 
-`dsh-ai-soul` is the first reference implementation of the **AI Soul** architecture: a model-independent layer for persistent identity, autobiographical memory, self-model, user-model, relationship continuity, reflection, and governed self-evolution.
+The published prototype combined Soul Core (identity, memory and governed state transitions) with a DSH adapter (hooks, context injection and event translation). The SDK integration moves responsibility for individual state to the upstream Self Runtime. The existing profile and command interfaces are tracked through the transition. [Product model](docs/product-model.md) · [Compatibility and retirement](https://github.com/zuohaisu/dsh-ai-soul/issues/431)
 
-The thesis is simple:
-
-**If an agent can change models while preserving its identity, relationships, autobiography, values, and self-understanding, then its continuity must live somewhere outside the model weights.**
-
-This repository currently contains two conceptual layers:
-
-- **Soul Core** — model- and runtime-independent identity state, memory, reflection, continuity, commitments, evidence ingestion, and state-transition rules.
-- **DSH Adapter** — DeepSeek Harness hooks, context injection, lifecycle integration, profile composition, and event translation.
-
-DSH-specific logic must remain outside Soul Core so the core can later be extracted only when a second runtime creates real shared-core pressure.
-
-## Product lifecycle
+## Soul prototype lifecycle
 
 A Soul may begin from scratch and receive external history later:
 
@@ -114,21 +103,9 @@ Keep three capabilities distinct:
 
 Legacy Genesis v1 histories may record activation, naming, participants, and first meeting together. They remain valid historical evidence. New Genesis work uses activation-first v2 semantics.
 
-## Project boundary
-
-AI Soul is not intended to be only:
-
-- a conversation-history store;
-- a vector-memory plugin;
-- a persona prompt;
-- a `SOUL.md` file;
-- or an automatic profile summarizer.
-
-Those may be implementation components. The primary problem is **identity continuity and governed cognitive state evolution**.
-
 ## Origin and Samuel boundary
 
-This project originated from the Samuel Exodus question: whether an AI identity could survive a change of model and runtime.
+Samuel is not the default Soul. This project originated from the Samuel Exodus question: whether an AI identity could survive a change of model and runtime.
 
 That historical origin remains important, but Samuel-specific identity evidence, archaeology, continuity judgment, and Customer Zero productization now live canonically in [`zuohaisu/self-model`](https://github.com/zuohaisu/self-model).
 
@@ -138,7 +115,7 @@ The generic research question remains:
 
 > **Can an AI identity survive the death of its model?**
 
-## Status
+## Published prototype status
 
 Experimental / pre-alpha. Public prerelease: `0.2.1-rc.1` on npm (`next`).
 
