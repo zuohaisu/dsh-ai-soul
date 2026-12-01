@@ -1,0 +1,5 @@
+# Why synthetic Self Runtime and legacy Soul never share a writer
+
+The original plugin loads a `FileSoulStore` and owns legacy lifecycle and growth. For the first Self Runtime integration the owner's decision in [#426](https://github.com/zuohaisu/dsh-ai-soul/issues/426) limited the change to an explicitly enabled synthetic profile, with canonical binding, compilation and append delegated to one Runtime. A failed synthetic connection cannot safely imply that the legacy Store owns that individual. Existing profiles and Samuel are outside this change; retirement is tracked separately in [#431](https://github.com/zuohaisu/dsh-ai-soul/issues/431).
+
+The previous in-process experiments demonstrated a possible DSH integration, not a distribution decision. The approved test instead installs the same private offline SDK in the DSH profile. A notification from the host is not a durable record: the adapter checks DSH's flush before sending observations and keeps the Runtime's event-specific receipts separate from request delivery. See the [current decision](../adr/0001-explicit-self-runtime-profile.md) and [reproduction](../self-runtime-dsh.md).
