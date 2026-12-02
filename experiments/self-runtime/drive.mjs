@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import { mkdir, writeFile, readFile, readdir } from 'node:fs/promises'
 import { join, dirname } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { createHash } from 'node:crypto'
 const root = process.cwd(), dist = process.argv[2], dsh = join(dist, 'lib/bin.js'), mode = process.argv[3] ?? 'both'
 const fixture = join(root, 'fixture'), hostState = join(root, 'host-state'), work = join(root, 'workspace'), home = join(root, 'dsh')
@@ -14,10 +15,12 @@ const options = JSON.parse(await readFile(join(fixture, 'probe-access.json'), 'u
 assert.match(options.profileId, /^fixture-[a-f0-9]+$/)
 assert.match(options.token, /^[a-f0-9]{64}$/)
 assert.ok(!process.env.DSH_HOME, 'driver sets its own DSH_HOME; do not inherit a user profile')
-assert.ok(['both', 'deny', 'versions'].includes(mode), 'usage: node drive.mjs DSH_INSTALL_DIR [both|deny|versions] [FIXTURE_LABEL]')
+assert.ok(['both', 'deny', 'versions', 'single', 'single-deny'].includes(mode), 'usage: node drive.mjs DSH_INSTALL_DIR [both|deny|versions|single|single-deny] [FIXTURE_LABEL]')
 for (const d of [hostState, work, isolatedHome]) await mkdir(d, { mode: 0o700, recursive: true })
 const section = 'self-runtime:individual'
-const config = { mode: 'synthetic', runtimeDir: fixture, hostStateDir: hostState, profileId: options.profileId, individualId: 'isolated-individual', namespace: 'app-a', taskId: 'test-dsh-scope', branchId: 'main' }
+const config = { runtimeDir: fixture, hostStateDir: hostState, profileId: options.profileId, namespace: 'app-a', branchId: 'main',
+  ...(mode.startsWith('single') ? { mode: 'synthetic-single', taskId: 'dsh-single' } : { mode: 'synthetic', taskId: 'test-dsh-scope', individualId: 'isolated-individual' }),
+}
 const overlay = join(root, 'overlay.yml')
 const disabled = ['llm-deepseek', 'session-log-deepseek', 'plugin-package-inventory-deepseek', 'deepseek-llm-api-extensions', 'persistent-bash', 'persistent-pwsh', 'tool-fs', 'tool-working-directory']
 await writeFile(overlay, disabled.map(id => `- id: ${id}\n  disabled: true\n`).join('') + `- id: ai-soul\n  config:\n    selfRuntime: ${JSON.stringify(config)}\n- insert:\n    - id: commands\n      name: '@deepseek-ai/dsh-commands'\n    - id: message-feedback\n      name: '@deepseek-ai/dsh-message-feedback'\n      config: { maxNoteBytes: 4096 }\n    - id: synthetic-fixture\n      name: ${JSON.stringify(fileURLToPath(new URL('./provider.mjs', import.meta.url)))}\n`, { mode: 0o600 })
@@ -30,7 +33,7 @@ async function host(label, action) {
   await writeFile(audit, '', { mode: 0o600 })
   const p = spawn(process.execPath, [dsh, '--profile', 'sdk-minimal', '--patch', overlay], { cwd: work, env: {
     PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: isolatedHome, DSH_HOME: home, DSH_AGENTS_HOME: join(root, 'agents'),
-    DSH_SOUL_SELF_RUNTIME_TOKEN: mode === 'deny' ? '0'.repeat(64) : options.token, DSH_DIST: dist, AUDIT: audit,
+    DSH_SOUL_SELF_RUNTIME_TOKEN: mode.endsWith('deny') ? '0'.repeat(64) : options.token, DSH_DIST: dist, AUDIT: audit,
   }, stdio: ['pipe', 'pipe', 'pipe', 'pipe', 'pipe'] })
   let stderr = '', stdout = '', id = 0
   p.stderr.on('data', c => { stderr += String(c) })
@@ -83,7 +86,101 @@ async function host(label, action) {
   }
 }
 const primary = sessions[0]
-if (mode === 'versions') {
+if (mode === 'single') {
+  const recallSession = `synthetic-dsh-recall-${tag}`
+  const codes = ['synthetic ledger marker alpha-426', 'synthetic ledger marker beta-426']
+  const byKind = (rows, kind) => rows.filter(x => x.type === kind).map(x => x.payload)
+  async function turn(h, id, text) {
+    const start = (await h.rows()).length
+    await h.ok('session/prompt', { sessionId: id, contentBlocks: [{ type: 'text', text }] })
+    await h.ok('session/wait', { sessionId: id })
+    const events = h.events.filter(x => x.sessionId === id).map(x => x.event)
+    const end = events.findLast(e => e.type === 'turn/end')
+    assert.equal(end?.data.reason.kind, 'completed')
+    await h.waitCapture(id, end.seq)
+    const rows = (await h.rows()).slice(start)
+    const generated = byKind(rows, 'generated').find(r => r.sessionId === id)
+    const admission = byKind(rows, 'admission').find(x => x.sessionId === id && x.turn === generated.turn)
+    assert.equal(generated.individualId, 'isolated-individual')
+    assert.ok(Number.isSafeInteger(admission.admittedSeq))
+    assert.equal(admission.contextHash, generated.hash)
+    const provider = rows.filter(r => r.type === 'provider')
+    assert.equal(provider.length, 2)
+    assert.ok(provider.every(r => r.compiledHash === generated.hash))
+    return { messageId: events.findLast(e => e.type === 'assistant/message').data.message.id, generated, rows }
+  }
+  const original = await host('single-first', async h => {
+    const left = await turn(h, primary, codes[0])
+    const right = await turn(h, sessions[1], codes[1])
+    return { left, right }
+  })
+  // This transition is a separate trusted fixture operation, never a DSH plugin permission.
+  const { stdout } = await promisify(execFile)(process.execPath,
+    [fileURLToPath(new URL('./govern.mjs', import.meta.url)), 'accepted', 'single'])
+  process.stdout.write(stdout)
+  const expected = JSON.parse(await readFile(join(root, 'expected-versions.json'), 'utf8'))
+  assert.notEqual(expected.version, original.left.generated.individualVersion)
+  const after = await host('single-after', async h => {
+    const item = { sessionId: primary, messageId: original.left.messageId, rating: 'positive', ifVersion: null }
+    const put = await h.hostFeedback('put', item)
+    assert.ok(put.ok, JSON.stringify(put))
+    const edited = await h.hostFeedback('put', { ...item, rating: 'negative', ifVersion: put.value.version })
+    assert.ok(edited.ok, JSON.stringify(edited))
+    const removed = await h.hostFeedback('delete', { sessionId: primary, messageId: item.messageId, ifVersion: edited.value.version })
+    assert.ok(removed.ok, JSON.stringify(removed))
+    const recalled = await turn(h, recallSession, 'synthetic ledger marker please recall')
+    assert.deepEqual(recalled.generated.recalled.map(x => x.sessionId).sort(), [...sessions].sort())
+    assert.equal(recalled.generated.commitVersion, expected.commit)
+    assert.equal(recalled.generated.individualVersion, expected.version)
+    const sources = recalled.generated.recalled.map(({ namespace, ...source }) => ({ ...source, textHash: sha(codes[sessions.indexOf(source.sessionId)]) }))
+    for (const row of recalled.rows.filter(r => r.type === 'provider')) assert.deepEqual(row.recalled, sources)
+    await h.ok('session/resume', { sessionId: primary })
+    await h.waitCapture(primary, 1)
+    const resumed = await turn(h, primary, 'synthetic continuation after restart')
+    assert.equal(resumed.generated.commitVersion, original.left.generated.commitVersion)
+    assert.equal(resumed.generated.individualVersion, original.left.generated.individualVersion)
+    return h.rows()
+  })
+  const receipts = new Map([...byKind(original.left.rows, 'receipt'), ...byKind(original.right.rows, 'receipt'), ...byKind(after, 'receipt')].map(row => [row.receiptRef, row]))
+  const persisted = join(fixture, 'individuals/isolated-individual/events')
+  const transcripts = new Map()
+  for (const p of (await readdir(join(home, 'sessions'), { recursive: true })).filter(p => p.endsWith('/session.v4.jsonl'))) {
+    const [header, ...events] = (await readFile(join(home, 'sessions', p), 'utf8')).trim().split('\n').map(JSON.parse)
+    transcripts.set(header.id, events)
+  }
+  const feedback = []
+  for (const [ref, row] of receipts) {
+    const key = ref.split(':').at(-1)
+    const { event } = JSON.parse(await readFile(join(persisted, `${key}.json`), 'utf8'))
+    const source = JSON.parse(event.transcriptRef)
+    assert.equal(source.seq, row.seq)
+    assert.deepEqual(JSON.parse(source.transcript), { namespace: 'app-a', sessionId: row.sessionId })
+    const basedOn = transcripts.get(row.sessionId).find(e => e.seq === row.seq)
+    assert.equal(basedOn.type, row.type)
+    if (row.type.startsWith('feedback/')) feedback.push({ ...row, kind: event.kind, key, target: event.target?.key })
+    if (row.type === 'user/message') assert.equal(event.text, basedOn.data.content[0].text)
+  }
+  assert.equal((await readdir(persisted)).filter(x => x.endsWith('.json')).length, receipts.size)
+  assert.deepEqual(feedback.map(x => [x.sessionId, x.kind]), [[primary, 'feedback'], [primary, 'correction'], [primary, 'withdrawal']])
+  assert.deepEqual(feedback.slice(1).map(x => x.target), feedback.slice(0, -1).map(x => x.key))
+  console.log(JSON.stringify({ surface: 'real DSH SDK app with production plugin, not TUI', originalSessions: sessions.length, sourcesRecalled: 2,
+    providerRequests: 8, matchedDurableReceipts: receipts.size, coldFeedback: feedback.length, replayDeduplication: true,
+    oldVersionPinned: true, freshVersionRefreshed: true }))
+} else if (mode === 'single-deny') {
+  const store = join(fixture, 'individuals/isolated-individual/events')
+  const list = () => readdir(store).catch(error => { if (error.code === 'ENOENT') return []; throw error })
+  const previous = (await list()).sort()
+  await host('single-deny', async h => {
+    const sessionId = 'synthetic-no-authorization'
+    const submitted = await h.rpc('session/prompt', { sessionId, contentBlocks: [{ type: 'text', text: 'synthetic unauthorized' }] })
+    if (!submitted.error) await h.rpc('session/wait', { sessionId })
+    const rows = await h.rows()
+    assert.ok(rows.some(row => row.type === 'failure' && row.payload.phase === 'admission'))
+    assert.ok(!rows.some(row => ['provider', 'receipt', 'generated'].includes(row.type)))
+  })
+  assert.deepEqual((await list()).sort(), previous)
+  console.log('Single-individual invalid grant: zero provider requests and canonical writes')
+} else if (mode === 'versions') {
   const expected = JSON.parse(await readFile(join(root, 'expected-versions.json'), 'utf8'))
   await host(`versions-${expected.phase}`, async h => {
     await h.ok('session/resume', { sessionId: primary })

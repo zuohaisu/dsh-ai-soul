@@ -6,6 +6,9 @@ const lifecycle = new Set([
   'session/end-seed', 'session/title', 'session/title-llm-request', 'step/end', 'step/start',
   'system/message', 'turn/end', 'turn/start', 'working-directory/change', 'workspace-root/change',
   'command/run', 'command/done',
+  // Stock TUI records its initial permissions before the first turn. These
+  // host settings are neither user input nor observations about the individual.
+  'permission/preset', 'sandbox/mode', 'approval/policy',
 ])
 const recovery = new Set(['TOOL_NOT_STARTED', 'TOOL_OUTCOME_UNKNOWN'])
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -35,7 +38,7 @@ function visibleText(parts) {
 }
 
 /** The DSH transcript is the replay source. The synthetic SDK receives only bounded observations. */
-export function projectDshObservations(events, scope) {
+export function projectDshObservations(events, scope, { messageFeedback = true } = {}) {
   const mapped = [], calls = new Map(), assistants = new Set(), feedback = new Map()
   let model = null
   for (const [seq, event] of events.entries()) {
@@ -95,6 +98,7 @@ export function projectDshObservations(events, scope) {
           break
         case 'feedback/message-put':
         case 'feedback/message-delete': {
+          if (!messageFeedback) continue // entry mode owns this chain via authenticated reply feedback
           const put = type === 'feedback/message-put'
           const item = put ? data.item : data
           requireShape(data.sessionId === scope.sessionId && assistants.has(item?.messageId), 'unbound DSH feedback target')
@@ -119,7 +123,9 @@ export function projectDshObservations(events, scope) {
         schema: 'experience/1', individualId: scope.individualId, namespace: scope.namespace,
         sessionId: scope.sessionId, eventId, host: 'deepseek-harness', individualVersion: scope.individualVersion,
         model, at: new Date(event.time).toISOString(), mode: 'simulated', trust,
-        transcriptRef: JSON.stringify({ namespace: scope.namespace, sessionId: scope.sessionId, seq }),
+        transcriptRef: scope.transcript === undefined
+          ? JSON.stringify({ namespace: scope.namespace, sessionId: scope.sessionId, seq })
+          : JSON.stringify({ seq, transcript: scope.transcript }),
         kind, text, salience: 0, origins: [], target,
       }
       mapped.push({ seq, type, observation: { event: experience, previousEventId: mapped.at(-1)?.observation.event.eventId ?? null } })

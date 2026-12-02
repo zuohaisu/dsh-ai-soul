@@ -161,6 +161,14 @@ test('capture failure does not advance without matching receipts; later notifica
   assert.equal((await report()).status, 'captured')
 })
 
+test('stock TUI permission bootstrap stays in the transcript, not in Runtime observations', () => {
+  const scope = { ...cfg, sessionId: header.id, individualVersion: binding.individualVersion }
+  const events = [event(0, 'permission/preset', { preset: 'workspace-write' }), event(1, 'sandbox/mode', { mode: 'workspace-write' }),
+    event(2, 'approval/policy', { policy: 'ask' }), human(3), assistant(4)]
+  assert.deepEqual(projectDshObservations(events, scope).map(row => [row.seq, row.observation.event.kind]), [[3, 'input'], [4, 'claim']])
+  assert.throws(() => projectDshObservations([events[0], { ...events[1], seq: 3 }], scope), /noncontiguous/)
+})
+
 test('tool repair preserves unknown; feedback edits and withdrawal share original source; unknown events fail closed', () => {
   const scope = { ...cfg, sessionId: header.id, individualVersion: binding.individualVersion }
   const message = { source: { kind: 'tool', callId: 'absent' }, toolCallId: 'absent', content: [{ type: 'text', text: 'must not become known' }] }
