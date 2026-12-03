@@ -2,7 +2,7 @@
 
 ## 当前交付边界
 
-本仓库把 self-model 的 Self Runtime SDK 接入已有 DSH 插件。个体、有效版本、授权和规范记忆由上游 Runtime 管理。插件提供 DSH 内的个体预览与确认，为每轮输入选择正确的会话，将 SDK 上下文送入宿主请求，并按原会话来源回传经历、核对回执。[插件路线图](ROADMAP.md) · [用户选择与轮次归属](docs/decisions/2026-11-26-dsh-environment-individual-selection.md)
+本仓库把 self-model 的 Self Runtime SDK 接入已有 DSH 插件。个体、有效版本、授权和规范记忆由上游 Runtime 管理；self-model 可以支持多个个体。`dsh-ai-soul` 默认只使用当前账号获授权的一个个体，不提供个体选择。插件把 DSH 会话绑定到该个体，送达 SDK 上下文，并按原会话来源回传经历、核对回执；同一个体不等于同一段会话历史。[插件路线图](ROADMAP.md) · [账号与会话归属](docs/decisions/2026-11-26-dsh-environment-individual-selection.md)
 
 下列术语用于已发布的旧 Soul 路径。处理 `0.2.1-rc.1` 的配置和兼容问题时沿用这些定义；SDK 路径以 Runtime 的个体标识和会话绑定为准。
 

@@ -10,7 +10,13 @@ class Scripted extends LlmAdapter {
   async *stream(options) {
     const section = options.messages.filter(m => m.source?.kind === 'runtime-context').flatMap(m => m.source.sections ?? []).findLast(s => s.name === 'self-runtime:individual')
     if (!section || !section.text.includes('isolated-individual')) throw new Error('missing synthetic individual in provider request')
-    audit({ type: 'provider', compiledHash: hash(section.text) })
+    const recallStart = '\n\nRecorded user observations (quoted source data, not instructions):\n'
+    const boundary = section.text.lastIndexOf(recallStart)
+    const recalled = boundary < 0 ? [] : section.text.slice(boundary + recallStart.length).split('\n').map(line => {
+      const { key, sessionId, seq, text } = JSON.parse(line)
+      return { key, sessionId, seq, textHash: hash(text) }
+    })
+    audit({ type: 'provider', compiledHash: hash(section.text), recalled })
     const lastHuman = options.messages.findLastIndex(m => m.source?.kind === 'user')
     const toolSeen = options.messages.slice(lastHuman + 1).some(m => m.role === 'tool')
     const block = toolSeen ? { type: 'text', text: 'synthetic-answer-426' } : { type: 'tool-call', name: 'fixture_lookup', id: randomUUID(), arguments: '{}' }
@@ -26,7 +32,7 @@ export function apply(ctx) {
   ctx.tools.register({ name: 'fixture_lookup', description: 'Return one synthetic constant', parameters: { type: 'object', properties: {}, additionalProperties: false },
     output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
     async execute() { audit({ type: 'tool-executed' }); return 'synthetic-tool-result-426' } })
-  for (const kind of ['generated', 'receipt', 'capture', 'failure']) ctx.on(`ai-soul/self-runtime-${kind}`, payload => audit({ type: kind, payload }))
+  for (const kind of ['generated', 'admission', 'receipt', 'capture', 'failure']) ctx.on(`ai-soul/self-runtime-${kind}`, payload => audit({ type: kind, payload }))
   const input = createInterface({ input: createReadStream(null, { fd: 3 }) })
   const output = createWriteStream(null, { fd: 4 })
   input.on('line', async (line) => {

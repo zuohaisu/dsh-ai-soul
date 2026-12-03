@@ -2,9 +2,9 @@
 
 > **The model is not the soul.**
 
-This DSH plugin integrates the Self Runtime SDK from self-model. The goal is for a user to reconnect to an individual after restarting DeepSeek Harness and to control which individual receives each conversation. Self-model owns the individual container, its SDK and memory governance. This plugin owns the DSH entry point, session routing, context delivery and event capture.
+This DSH plugin integrates the Self Runtime SDK from self-model. By default, the plugin is designed to connect automatically to one authorized individual for the signed-in account. DSH sessions share that individual, not their conversation histories. Self-model can support multiple individuals; it owns the individual container, SDK, authorization and memory governance. This plugin owns the DSH entry point, session binding, context delivery and event capture.
 
-The SDK integration is at the first of four milestones. A candidate package has run in an isolated DSH host. The normal user entry point and the owner's four-code acceptance run are pending. The roadmap tracks integration, onboarding, user acceptance and the first installable SDK-based release. [Plugin roadmap](ROADMAP.md) · [Wiki overview](https://github.com/zuohaisu/dsh-ai-soul/wiki) · [Integration evidence](https://github.com/zuohaisu/dsh-ai-soul/issues/426)
+Automatic connection to one pre-provisioned synthetic individual has been verified in stock DSH/TUI with two terminal windows and a restart. The run used a scripted provider, not real account login or a real model, and is not a release. The roadmap tracks onboarding and the first installable SDK-based release. [Plugin roadmap](ROADMAP.md) · [Wiki overview](https://github.com/zuohaisu/dsh-ai-soul/wiki) · [Integration evidence](https://github.com/zuohaisu/dsh-ai-soul/issues/426)
 
 ## Install
 

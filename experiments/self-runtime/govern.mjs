@@ -5,8 +5,9 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
-const phase = process.argv[2]
-assert.ok(['rejected', 'accepted', 'undone'].includes(phase), 'usage: node govern.mjs rejected|accepted|undone')
+const phase = process.argv[2], flow = process.argv[3]
+assert.ok(['rejected', 'accepted', 'undone'].includes(phase) && (flow === undefined || (flow === 'single' && phase === 'accepted')),
+  'usage: node govern.mjs rejected|accepted|undone [single (accepted only)]')
 const root = process.cwd(), dir = join(root, 'fixture'), id = 'isolated-individual'
 const fixture = JSON.parse(await readFile(join(dir, 'probe-access.json'), 'utf8')).a
 assert.match(fixture.profileId, /^fixture-[a-f0-9]+$/)
@@ -22,9 +23,10 @@ const servicePath = join(root, 'dsh/profiles/sdk-minimal/node_modules/@self-mode
 const { EvolutionStore } = await import(pathToFileURL(join(servicePath, 'state/evolution-store.js')))
 const store = new EvolutionStore(join(dir, 'individuals'), id)
 const current = await store.load()
-const [first, restart] = await Promise.all(['first', 'restart'].map(label => readFile(join(root, `${label}.jsonl`), 'utf8').then(data => data.trim().split('\n').map(JSON.parse))))
-const original = first.find(row => row.type === 'generated').payload
-const toolReceipts = [...first, ...restart].filter(row => row.type === 'receipt' && row.payload.type === 'tool/result').map(row => row.payload.receiptRef.split(':').at(-1))
+const labels = flow === 'single' ? ['single-first'] : ['first', 'restart']
+const audits = await Promise.all(labels.map(label => readFile(join(root, `${label}.jsonl`), 'utf8').then(data => data.trim().split('\n').map(JSON.parse))))
+const original = audits[0].find(row => row.type === 'generated').payload
+const toolReceipts = audits.flat().filter(row => row.type === 'receipt' && row.payload.type === 'tool/result').map(row => row.payload.receiptRef.split(':').at(-1))
 const sourceRefs = [...new Set(toolReceipts)].map(key => ({ individualId: id, key }))
 assert.equal(sourceRefs.length, 2)
 const at = new Date().toISOString()

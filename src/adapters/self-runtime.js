@@ -17,8 +17,10 @@ const shallowInside = (parent, child) => {
 export function validateSelfRuntimeConfig(raw, env = process.env) {
   if (Object.keys(raw).some(k => k !== 'selfRuntime')) throw new TypeError('Self Runtime and legacy Soul settings cannot be combined')
   const cfg = raw.selfRuntime
-  if (!cfg || Object.keys(cfg).sort().join(',') !== 'branchId,hostStateDir,individualId,mode,namespace,profileId,runtimeDir,taskId'
-    || cfg.mode !== 'synthetic' || !['profileId', 'individualId', 'namespace', 'taskId', 'branchId'].every(k => label(cfg[k]))
+  const single = cfg?.mode === 'synthetic-single'
+  const scope = ['branchId', 'namespace', 'profileId', 'taskId', ...(single ? [] : ['individualId'])]
+  if (!cfg || Object.keys(cfg).sort().join(',') !== [...scope, 'hostStateDir', 'mode', 'runtimeDir'].sort().join(',')
+    || (!single && cfg.mode !== 'synthetic') || !scope.every(k => label(cfg[k]))
     || !['runtimeDir', 'hostStateDir'].every(k => typeof cfg[k] === 'string' && isAbsolute(cfg[k]))) {
     throw new TypeError('Self Runtime requires an explicit synthetic mode, binding scope and absolute private directories')
   }
@@ -35,7 +37,7 @@ async function privateHostState(cfg) {
   return dir
 }
 
-async function readBinding(path) {
+export async function readBinding(path) {
   let file
   try { file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK) }
   catch (error) { if (error.code === 'ENOENT') return null; throw error }
@@ -46,7 +48,7 @@ async function readBinding(path) {
   } finally { await file.close() }
 }
 
-async function recordBinding(dir, path, claim) {
+export async function recordBinding(dir, path, claim) {
   const temp = join(dir, `.binding-${randomUUID()}`)
   const file = await open(temp, 'wx', 0o600)
   try {
@@ -61,7 +63,7 @@ async function recordBinding(dir, path, claim) {
   try { await parent.sync() } finally { await parent.close() }
 }
 
-function compiledContext(result, binding, individualId) {
+export function compiledContext(result, binding, individualId) {
   const text = result?.context?.text
   if (result?.delivery !== 'unobserved' || result.section !== section || result.commitVersion !== binding.commitVersion
     || result.recallVersion !== binding.recallVersion || result.context?.individualId !== individualId
@@ -205,9 +207,10 @@ export async function applySelfRuntime(ctx, raw) {
     throw new Error('Self Runtime requires the verified @self-model/runtime-sdk installed in the DSH profile')
   })
   if (typeof ctx.inject !== 'function') throw new Error('Self Runtime requires DSH Cordis service injection')
+  const mount = cfg.mode === 'synthetic-single' ? (await import('./self-runtime-single.js')).mountSingleIndividual : mountSelfRuntime
   ctx.inject(['sessions'], sub => {
     const { token, runtimeDir: directory, profileId } = cfg
     const client = new LocalRuntimeClient({ directory, profileId, token })
-    mountSelfRuntime(sub, cfg, dir, client)
+    mount(sub, cfg, dir, client)
   })
 }
