@@ -1,11 +1,13 @@
 {
   "name": "dsh-ai-soul",
-  "version": "0.2.1-rc.1",
+  "version": "0.2.1-rc.2",
   "description": "Persistent identity layer for DeepSeek Harness",
   "type": "module",
   "main": "./src/index.js",
   "exports": {
     ".": "./src/index.js",
+    "./client": "./src/client/individual-label.js",
+    "./package.json": "./package.json",
     "./core": "./src/core/index.js",
     "./profile-preflight": "./src/profile-preflight.js",
     "./surface-continuity-preflight": "./src/surface-continuity-preflight.js",
@@ -80,6 +82,10 @@
     "node": ">=20"
   },
   "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+    },
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
