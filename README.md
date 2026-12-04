@@ -18,6 +18,8 @@ This package is still experimental / pre-alpha. Published prereleases are verifi
 
 Start with the [ordinary-user quickstart](docs/quickstart.md) for Genesis, Soul/profile configuration, preflight, and runtime composition.
 
+In the SDK-enabled single-individual profile, DSH Web shows the authorized individual's name in the current conversation header after a successful turn binding. A conversation created before the upgrade gains its label on its next authorized turn. Opening a conversation only reads its existing binding. The operator installs the compatible private Runtime SDK separately in the profile.
+
 ## Discoverability
 
 DeepSeek Harness currently documents the GitHub `dsh-plugin` topic as its plugin-discovery mechanism. There is no first-party DeepSeek marketplace or registry submission flow documented at this time. Community registries and marketplaces may also index repositories carrying that topic, but those are third-party discovery surfaces rather than DeepSeek endorsements.

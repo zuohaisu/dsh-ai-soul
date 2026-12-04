@@ -22,7 +22,11 @@ async function setup(t, list = allowed) {
   const log = [], hooks = new Map(), rows = [], sections = [], stored = []
   const session = { id: 'fixture-root', header: { version: 4, id: 'fixture-root', isSeeded: false, createdAt: 0 }, snapshotEvents: () => [...log] }
   const agent = { session, ctx: { systemPrompt: { context: sec => sections.push(sec) } } }
-  const ctx = { on: (name, fn) => hooks.set(name, fn), emit: (name, row) => rows.push({ name, row }), sessions: { flush: async () => true } }
+  let labelRoute
+  const web = { connection: { fetch: { register: route => { labelRoute = route } } },
+    sessionPersistence: { stat: async id => id === session.id ? { header: session.header } : undefined } }
+  const ctx = { on: (name, fn) => hooks.set(name, fn), emit: (name, row) => rows.push({ name, row }),
+    inject: (_, mount) => mount(web), sessions: { flush: async () => true } }
   const feedback = [], persisted = new Map()
   const record = observation => {
     const receiptRef = ref(observation.event)
@@ -45,7 +49,7 @@ async function setup(t, list = allowed) {
   mountSingleIndividual(ctx, cfg, dir, client)
   t.after(async () => { hooks.get('dispose')(); await rm(dir, { recursive: true, force: true }) })
   await hooks.get('agent/created')({ agent })
-  return { agent, log, rows, sections, stored, hooks, client, ctx, feedback }
+  return { agent, log, rows, sections, stored, hooks, client, ctx, feedback, labelRoute, web }
 }
 
 const evidence = (f, kind) => f.rows.filter(row => row.name.endsWith(`-${kind}`)).map(row => row.row)
@@ -88,6 +92,42 @@ test('unique selected grant is authoritative, not list order, an empty slot or a
     { ...allowed, candidates: [...allowed.candidates, { individualId: 'fixture-two' }] }, { ...allowed, creationSlot: 'unused' }]) {
     await assert.rejects(oneAuthorizedIndividual({ listIndividuals: async () => state }), /one pre-provisioned/)
   }
+})
+
+test('Web label reads only the addressed durable root binding and a current matching grant', async t => {
+  const list = { ...allowed, candidates: [{ individualId: 'fixture-one', name: 'Cedar' }] }
+  const f = await setup(t, list)
+  const read = async (id = f.agent.session.id) => {
+    const response = await f.labelRoute.fetch(new Request(`https://fixture.invalid/api/ai-soul.individual-label?sessionId=${id}`))
+    assert.equal(response.headers.get('cache-control'), 'no-store')
+    return response.json()
+  }
+  assert.equal(f.labelRoute.path, '/api/ai-soul.individual-label')
+  assert.deepEqual(await read(), { name: null })
+  let release
+  f.client.beginRound = () => new Promise(resolve => { release = () => resolve(binding) })
+  append(f, 'turn/start', { turn: 1 })
+  const first = admit(f, 1)
+  await eventually(() => typeof release === 'function')
+  assert.deepEqual(await read(), { name: null })
+  release()
+  assert.equal(await first, 'enter')
+  assert.deepEqual(await read(), { name: 'Cedar' })
+  assert.deepEqual(await read('other-session'), { name: null })
+  detach(f)
+  assert.deepEqual(await read(), { name: 'Cedar' })
+  list.candidates[0].name = null
+  assert.deepEqual(await read(), { name: 'Unnamed individual' })
+  list.current = null
+  assert.deepEqual(await read(), { name: null })
+  list.current = 'fixture-one'
+  list.generation++
+  assert.deepEqual(await read(), { name: null }, 'selecting the same individual again does not reauthorize the earlier session')
+  list.generation--
+  f.web.sessionPersistence.stat = async () => ({ header: { ...f.agent.session.header, createdAt: 9 } })
+  assert.deepEqual(await read(), { name: null })
+  f.web.sessionPersistence.stat = async () => { throw new Error('private storage detail') }
+  assert.deepEqual(await read(), { name: null })
 })
 
 test('a denied grant cannot reach provider admission, register a body or write', async t => {

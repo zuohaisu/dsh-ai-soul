@@ -30,14 +30,18 @@ function hasUnboundHistory(events) {
   return turn !== undefined
 }
 
-export async function oneAuthorizedIndividual(client) {
+async function authorizedCandidate(client) {
   const listing = await client.listIndividuals()
   if (!Array.isArray(listing?.candidates) || listing.candidates.length !== 1 || listing.creationSlot !== null
     || !person(listing.current) || listing.candidates[0]?.individualId !== listing.current
     || !Number.isSafeInteger(listing.generation) || listing.generation <= 0) {
     throw new Error('DSH requires one pre-provisioned and selected authorized individual')
   }
-  return listing.current
+  return { ...listing.candidates[0], generation: listing.generation }
+}
+
+export async function oneAuthorizedIndividual(client) {
+  return (await authorizedCandidate(client)).individualId
 }
 
 async function withSourceRecall(client, route, query) {
@@ -78,10 +82,46 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
   const identity = session => ({ sessionId: session.id, createdAt: session.header.createdAt, namespace: cfg.namespace,
     profileId: cfg.profileId, taskId: cfg.taskId, branchId: cfg.branchId })
   const path = (session, kind, key = null) => join(dir, `${digest(['synthetic-single', kind, cfg.namespace, session.id, key])}.json`)
+  // A replacement credential or Runtime needs its own successful round.
+  const labelPath = session => path(session, 'web-label', digest([cfg.runtimeDir, cfg.token]))
   const fail = (session, phase) => {
     emit('failure', { sessionId: session.id, status: 'failed', phase })
     console.error(`[dsh-ai-soul] single-individual ${phase} failed; no unverified receipt or authority inferred`)
   }
+
+  async function readLabel(sessionId, web, signal) {
+    const live = active.get(sessionId)
+    const header = live?.session.header ?? (await web.sessionPersistence.stat(sessionId, { signal }))?.header
+    const session = { id: sessionId, header }
+    if (!isDshRoot(session) || live?.labelBlocked || live?.failed) return null
+    const proof = await readBinding(labelPath(session))
+    if (!person(proof?.individualId) || !same(proof.identity, identity(session))) return null
+    const candidate = await authorizedCandidate(client)
+    if (disposing || active.get(sessionId) !== live || live?.labelBlocked || live?.failed
+      || proof.individualId !== candidate.individualId || proof.generation !== candidate.generation) return null
+    if (candidate.name === null) return 'Unnamed individual'
+    return typeof candidate.name === 'string' && candidate.name.trim() && candidate.name.length <= 100
+      && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(candidate.name) ? candidate.name.trim() : null
+  }
+
+  // DSH Connection admits only the authenticated owner to exact fetch routes.
+  // Opening a cold header must never resume its agent or create a Runtime binding.
+  ctx.inject?.(['connection', 'sessionPersistence'], web => {
+    web.connection.fetch.register({
+      path: '/api/ai-soul.individual-label', methods: ['GET'], requestBody: 'buffered',
+      fetch: async request => {
+        const params = new URL(request.url).searchParams
+        const sessionId = params.get('sessionId')
+        let name = null
+        if (!disposing && params.size === 1 && typeof sessionId === 'string' && /^[\w-]{1,128}$/.test(sessionId)) {
+          try {
+            name = await readLabel(sessionId, web, request.signal)
+          } catch { /* Unavailable authorization or storage has no displayable name. */ }
+        }
+        return Response.json({ name }, { headers: { 'Cache-Control': 'no-store' } })
+      },
+    })
+  })
 
   function track(operation) {
     work.add(operation)
@@ -189,6 +229,7 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
     const state = active.get(agent.session.id)
     if (!state || state.session !== agent.session || disposing) return { kind: 'reject' }
     if (state.turn?.number === turn) return next()
+    state.labelBlocked = true
     try {
       const input = messages.filter(m => m.source?.kind === 'user')
       if (!input.length) return { kind: 'reject' }
@@ -198,7 +239,7 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
       const start = transcript.findLast(e => e.type === 'turn/start')
       if (start?.data?.turn !== turn || state.failed || state.turn) throw new Error('DSH turn provenance is not ready')
       signal?.throwIfAborted()
-      const individualId = await oneAuthorizedIndividual(client)
+      const { individualId, generation } = await authorizedCandidate(client)
       const claim = { identity: identity(session), individualId }
       const stored = await readBinding(headPath)
       if (stored !== null && !same(stored, claim)) throw new Error('DSH session belongs to a different binding')
@@ -216,10 +257,15 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
       await recordBinding(dir, path(session, 'turn', start.seq), { identity: claim.identity, contextHash: generated.hash,
         route: { status: route.status, scope: route.scope, binding: route.binding } })
       signal?.throwIfAborted()
+      try {
+        await recordBinding(dir, labelPath(session), { ...claim, generation })
+        state.labelBlocked = false
+      } catch { fail(session, 'label') }
+      signal?.throwIfAborted()
       state.turn = { number: turn, start: start.seq, generated }
       emit('generated', { sessionId: session.id, individualId, turn, individualVersion: route.binding.individualVersion,
         commitVersion: route.binding.commitVersion, ...recall })
-    } catch { fail(state.session, 'admission'); return { kind: 'reject' } }
+    } catch { state.labelBlocked = true; fail(state.session, 'admission'); return { kind: 'reject' } }
     return next()
   })
   ctx.on('session/event', (session, event) => {
