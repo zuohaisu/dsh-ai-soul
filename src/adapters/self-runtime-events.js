@@ -9,12 +9,29 @@ const lifecycle = new Set([
   // Stock TUI records its initial permissions before the first turn. These
   // host settings are neither user input nor observations about the individual.
   'permission/preset', 'sandbox/mode', 'approval/policy',
+  // DSH appends log-only audit, UI-state and transport bookkeeping inside an
+  // ordinary tool turn. These are host records, not observations about the individual.
+  'agent-preset/selected', 'approval/asked', 'approval/decided', 'hook/invoked', 'hook/result',
+  'llm/retry', 'llm/retry-started', 'plan/mode', 'todo/write', 'workspace/changes',
 ])
 const recovery = new Set(['TOOL_NOT_STARTED', 'TOOL_OUTCOME_UNKNOWN'])
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const label = value => typeof value === 'string' && value.trim().length > 0
 const position = value => Number.isSafeInteger(value) && value >= 0
 const requireShape = (ok, message) => { if (!ok) throw new TypeError(message) }
+
+/**
+ * Only this adapter's own refusals are safe to surface: their messages are static
+ * host vocabulary plus a sequence number. `skipTurn` marks a deterministic
+ * transcript-shape refusal raised before any Runtime write.
+ */
+export class CaptureRefusal extends Error {
+  constructor(message, { skipTurn = false } = {}) {
+    super(message)
+    this.name = 'CaptureRefusal'
+    this.skipTurn = skipTurn
+  }
+}
 
 export function isDshRoot(session) {
   const h = session?.header
@@ -38,12 +55,15 @@ function visibleText(parts) {
 }
 
 /** The DSH transcript is the replay source. The synthetic SDK receives only bounded observations. */
-export function projectDshObservations(events, scope, { messageFeedback = true } = {}) {
+export function projectDshObservations(events, scope, { messageFeedback = true, omit = [] } = {}) {
   const mapped = [], calls = new Map(), assistants = new Set(), feedback = new Map()
   let model = null
   for (const [seq, event] of events.entries()) {
     try {
       requireShape(record(event) && event.seq === seq && record(event.data) && position(event.time), 'invalid or noncontiguous DSH event')
+      // An explicitly uncaptured turn stays out of later settlements; its boundary
+      // is durably recorded and reported, never silently reinterpreted.
+      if (omit.some(([from, to]) => seq >= from && seq <= to)) continue
       requireShape(event.type === 'system/message' || event.surfaceOp === undefined || event.surfaceOp === 'append', 'unsupported DSH surface rewrite')
       const { type, data } = event
       if (type === 'session/end-seed') requireShape(data.inherited !== true, 'inherited transcript cannot be attributed')
@@ -110,7 +130,7 @@ export function projectDshObservations(events, scope, { messageFeedback = true }
           break
         }
         default:
-          throw new TypeError('unsupported DSH event type')
+          throw new TypeError(`unsupported DSH event type${/^[a-z0-9/-]{1,64}$/i.test(type) ? `: ${type}` : ''}`)
       }
       // No silent truncation under a stable evidence identity. The raw transcript remains available.
       requireShape(text === null || Buffer.byteLength(text) <= 16_000, 'DSH observation exceeds the synthetic capture budget')
@@ -130,7 +150,7 @@ export function projectDshObservations(events, scope, { messageFeedback = true }
       }
       mapped.push({ seq, type, observation: { event: experience, previousEventId: mapped.at(-1)?.observation.event.eventId ?? null } })
     } catch (error) {
-      throw new TypeError(`DSH event at seq ${seq}: ${error.message}`)
+      throw new CaptureRefusal(`DSH event at seq ${seq}: ${error.message}`, { skipTurn: true })
     }
   }
   return mapped
