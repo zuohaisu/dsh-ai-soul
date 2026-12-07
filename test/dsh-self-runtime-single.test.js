@@ -259,6 +259,181 @@ test('cold feedback uses the committed host prefix and the original reply for ad
   assert.deepEqual(f.feedback.slice(2).map(x => x.change.previousFeedbackRef), receipts.slice(1, 3).map(x => x.receiptRef))
 })
 
+// A stock multi-step DSH turn: provider route, two steps, one approved tool call
+// and the log-only host bookkeeping the real harness appends around them.
+async function multiStepTurn(f, turn, bookkeeping = []) {
+  append(f, 'turn/start', { turn })
+  const entered = await admit(f, turn)
+  append(f, 'user/message', human)
+  append(f, 'user/message', { source: { kind: 'runtime-context', sections: [{ name: 'self-runtime:individual', text }] }, content: [] })
+  append(f, 'request/header', { header: { config: { provider: 'synthetic', model: 'fixture-model' } } })
+  append(f, 'step/start', { turn, step: 0 })
+  append(f, 'assistant/message', { message: { id: `fixture-reply-${turn}-a`, content: [{ type: 'text', text: 'fixture step answer' }] } })
+  append(f, 'tool/call', { callId: `fixture-call-${turn}`, name: 'bash', arguments: '{"command":"fixture"}', turn, step: 0 })
+  for (const [type, data] of bookkeeping) append(f, type, data)
+  append(f, 'tool/result', { message: { source: { kind: 'tool', callId: `fixture-call-${turn}` }, toolCallId: `fixture-call-${turn}`,
+    content: [{ type: 'text', text: 'fixture output' }] }, turn, step: 0 })
+  append(f, 'step/end', { turn, step: 0 })
+  append(f, 'step/start', { turn, step: 1 })
+  append(f, 'assistant/message', { message: { id: `fixture-reply-${turn}-b`, content: [{ type: 'text', text: 'fixture final answer' }] } })
+  append(f, 'step/end', { turn, step: 1 })
+  const end = append(f, 'turn/end', { turn, reason: { kind: 'completed' } })
+  return { entered, end }
+}
+const hostBookkeeping = [
+  ['approval/asked', { id: 'fixture-approval', toolName: 'bash', callId: 'fixture-call-1', reason: 'fixture approval' }],
+  ['approval/decided', { id: 'fixture-approval', outcome: 'allowed-once' }],
+  ['hook/invoked', { hook: 'fixture' }], ['hook/result', { hook: 'fixture' }],
+  ['llm/retry', { attempt: 1 }], ['plan/mode', { active: false }],
+  ['todo/write', { todos: [{ content: 'fixture task', status: 'completed' }] }],
+]
+function countFinishes(f) {
+  const finishes = [], original = f.client.finishRound
+  f.client.finishRound = async handle => { finishes.push(handle); return original(handle) }
+  return finishes
+}
+function captureConsole(t) {
+  const lines = [], original = console.error
+  console.error = (...args) => lines.push(args.join(' '))
+  t.after(() => { console.error = original })
+  return lines
+}
+
+test('a multi-step turn with an approved tool call captures, and the same session keeps admitting later turns', async t => {
+  const f = await setup(t)
+  const first = await multiStepTurn(f, 1, hostBookkeeping)
+  assert.equal(first.entered, 'enter')
+  await eventually(() => evidence(f, 'capture').some(row => row.capturedThrough === first.end))
+  assert.deepEqual(evidence(f, 'failure'), [])
+  assert.deepEqual(f.stored.map(x => x.event.kind), ['input', 'claim', 'action', 'result', 'claim'])
+  for (const turn of [2, 3]) {
+    const next = await multiStepTurn(f, turn)
+    assert.equal(next.entered, 'enter', `turn ${turn} was blocked after a captured first turn`)
+    await eventually(() => evidence(f, 'capture').some(row => row.capturedThrough === next.end))
+  }
+  assert.deepEqual(evidence(f, 'failure'), [])
+  assert.equal(evidence(f, 'receipt').length, 15)
+})
+
+test('a turn the host transcript cannot settle is closed explicitly and never blocks the rest of the session', async t => {
+  const f = await setup(t)
+  const finishes = countFinishes(f)
+  // compaction/start is a real DSH durable event whose replacement protocol this
+  // adapter does not interpret; it stays refused rather than guessed.
+  const first = await multiStepTurn(f, 1, [['compaction/start', { owner: 1 }]])
+  assert.equal(first.entered, 'enter')
+  await eventually(() => evidence(f, 'failure').some(row => row.phase === 'capture-skipped'))
+  const skipped = evidence(f, 'failure').find(row => row.phase === 'capture-skipped')
+  assert.equal(skipped.turn, 1)
+  assert.equal(skipped.through, first.end)
+  assert.match(skipped.reason, /unsupported DSH event type: compaction\/start/)
+  assert.deepEqual(finishes, [binding.handle], 'the uncaptured round is closed exactly once')
+  assert.deepEqual(f.stored, [], 'a skipped turn invents no observation or receipt')
+  assert.deepEqual(evidence(f, 'receipt'), [])
+  for (const turn of [2, 3]) {
+    const next = await multiStepTurn(f, turn)
+    assert.equal(next.entered, 'enter', `turn ${turn} was blocked by an earlier uncapturable turn`)
+    await eventually(() => evidence(f, 'capture').some(row => row.capturedThrough === next.end))
+  }
+  assert.equal(f.stored.length, 10)
+  detach(f)
+  f.client.beginRound = async () => assert.fail('replay requested a new round')
+  await attach(f)
+  await eventually(() => evidence(f, 'capture').length >= 4)
+  assert.equal(evidence(f, 'failure').filter(row => row.phase === 'capture-skipped').length, 1,
+    'replay does not retry the skipped boundary')
+  assert.equal(f.stored.length, 10)
+})
+
+test('an unconfirmed flush stays fail-closed and the same session recovers once the host acknowledges it', async t => {
+  const f = await setup(t)
+  let flushed = false
+  f.ctx.sessions.flush = async () => flushed
+  const finishes = countFinishes(f)
+  append(f, 'turn/start', { turn: 1 })
+  assert.equal(await admit(f, 1), 'enter')
+  append(f, 'user/message', human)
+  const end = append(f, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await eventually(() => evidence(f, 'failure').some(row => row.phase === 'capture'))
+  append(f, 'turn/start', { turn: 2 })
+  assert.deepEqual(await admit(f, 2, () => assert.fail('an unflushed prefix reached the provider')), { kind: 'reject' })
+  append(f, 'turn/end', { turn: 2, reason: { kind: 'blocked' } })
+  assert.deepEqual(f.stored, [])
+  assert.deepEqual(finishes, [], 'a retryable failure does not close or skip the round')
+  flushed = true
+  append(f, 'turn/start', { turn: 3 })
+  assert.equal(await admit(f, 3), 'enter', 'the session recovered after flush was acknowledged')
+  append(f, 'user/message', human)
+  const third = append(f, 'turn/end', { turn: 3, reason: { kind: 'completed' } })
+  await eventually(() => evidence(f, 'capture').some(row => row.capturedThrough === third))
+  assert.equal(f.stored.length, 2)
+  assert.ok(evidence(f, 'receipt').length > 0)
+  assert.equal(end < third, true)
+})
+
+test('an unconfirmed receipt is never skipped: the session stays closed and no authority is inferred', async t => {
+  const f = await setup(t)
+  const finishes = countFinishes(f)
+  f.client.appendObservations = async () => ({ receipts: [{ status: 'persisted', receiptRef: hex('9') }] })
+  const first = await multiStepTurn(f, 1)
+  assert.equal(first.entered, 'enter')
+  await eventually(() => evidence(f, 'failure').some(row => row.phase === 'capture'))
+  assert.deepEqual(evidence(f, 'failure').filter(row => row.phase === 'capture-skipped'), [])
+  assert.deepEqual(finishes, [])
+  assert.deepEqual(f.stored, [])
+  append(f, 'turn/start', { turn: 2 })
+  assert.deepEqual(await admit(f, 2, () => assert.fail('an unconfirmed receipt reached the provider')), { kind: 'reject' })
+  append(f, 'turn/end', { turn: 2, reason: { kind: 'blocked' } })
+  assert.deepEqual(evidence(f, 'receipt'), [])
+})
+
+test('a permanently denied grant keeps every later turn closed and writes nothing', async t => {
+  const f = await setup(t)
+  await multiStepTurn(f, 1)
+  await eventually(() => evidence(f, 'capture').length === 1)
+  const before = f.stored.length
+  f.client.listIndividuals = async () => ({ ...allowed, current: null })
+  for (const turn of [2, 3]) {
+    append(f, 'turn/start', { turn })
+    assert.deepEqual(await admit(f, turn, () => assert.fail('a denied grant reached the provider')), { kind: 'reject' })
+    append(f, 'turn/end', { turn, reason: { kind: 'blocked' } })
+  }
+  assert.equal(f.stored.length, before)
+  assert.equal(f.sections[0].text(), '')
+  assert.ok(evidence(f, 'failure').every(row => row.phase !== 'capture-skipped'))
+})
+
+test('failure diagnostics name only host vocabulary; foreign SDK errors leak no credential, handle or path', async t => {
+  const f = await setup(t)
+  const lines = captureConsole(t)
+  const secret = `token=${token} handle=${binding.handle} /private/runtime/socket`
+  f.client.appendObservations = async () => { throw new Error(`connect ECONNREFUSED ${secret}`) }
+  const first = await multiStepTurn(f, 1)
+  assert.equal(first.entered, 'enter')
+  await eventually(() => evidence(f, 'failure').some(row => row.phase === 'capture'))
+  const failure = evidence(f, 'failure').find(row => row.phase === 'capture')
+  assert.equal(typeof failure.reason, 'string')
+  const published = JSON.stringify(f.rows) + lines.join('\n')
+  for (const leak of [token, binding.handle, '/private/runtime/socket', 'ECONNREFUSED']) {
+    assert.ok(!published.includes(leak), `diagnostics leaked ${leak}`)
+  }
+  assert.deepEqual(f.stored, [])
+  append(f, 'turn/start', { turn: 2 })
+  assert.deepEqual(await admit(f, 2, () => assert.fail('a foreign capture error opened the provider gate')), { kind: 'reject' })
+})
+
+test('a feedback event that cannot be matched does not block later turns of the same session', async t => {
+  const f = await setup(t)
+  const first = await multiStepTurn(f, 1)
+  await eventually(() => evidence(f, 'capture').some(row => row.capturedThrough === first.end))
+  append(f, 'feedback/message-put', put(f, 'fixture-missing', 'positive'))
+  await eventually(() => evidence(f, 'failure').some(row => row.phase === 'feedback'))
+  const second = await multiStepTurn(f, 2)
+  assert.equal(second.entered, 'enter', 'unmatched feedback poisoned turn admission')
+  await eventually(() => evidence(f, 'receipt').length === 10)
+  assert.equal(evidence(f, 'capture').at(-1).capturedThrough, first.end, 'unmatched feedback is not acknowledged as captured')
+})
+
 test('live feedback waits for flush and refuses to acknowledge a missing earlier reply', async t => {
   const f = await setup(t)
   await settle(f)

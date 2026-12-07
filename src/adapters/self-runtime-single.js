@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 import { setImmediate as yieldToHost } from 'node:timers/promises'
-import { hash, isDshRoot } from './self-runtime-events.js'
+import { CaptureRefusal, hash, isDshRoot } from './self-runtime-events.js'
 import { readBinding, recordBinding } from './self-runtime.js'
 import { appendClosedRoundFeedback, prepareIndividualRound, settleIndividualRound } from './self-runtime-round.js'
 
@@ -35,7 +35,7 @@ async function authorizedCandidate(client) {
   if (!Array.isArray(listing?.candidates) || listing.candidates.length !== 1 || listing.creationSlot !== null
     || !person(listing.current) || listing.candidates[0]?.individualId !== listing.current
     || !Number.isSafeInteger(listing.generation) || listing.generation <= 0) {
-    throw new Error('DSH requires one pre-provisioned and selected authorized individual')
+    throw new CaptureRefusal('DSH requires one pre-provisioned and selected authorized individual')
   }
   return { ...listing.candidates[0], generation: listing.generation }
 }
@@ -51,20 +51,20 @@ async function withSourceRecall(client, route, query) {
   const result = await client.getMemoryContext(handle, query, budget, { history: true, primacy: false, recency: false })
   const sources = result?.retrieval?.historicalSources
   if (!Array.isArray(sources) || sources.length > 10 || !sources.every(key => typeof key === 'string' && /^[a-f0-9]{64}$/.test(key))) {
-    throw new Error('unexpected Self Runtime source lookup result')
+    throw new CaptureRefusal('unexpected Self Runtime source lookup result')
   }
   const recalled = []
   for (const key of new Set(sources)) {
     const row = await client.readMemorySource(handle, key)
     if (row?.individualId !== individualId || row.namespace !== namespace || row.mode !== 'simulated') {
-      throw new Error('Self Runtime returned a source outside the original grant')
+      throw new CaptureRefusal('Self Runtime returned a source outside the original grant')
     }
     if (row.kind !== 'input' || row.trust !== 'host_observed' || typeof row.text !== 'string' || !row.text.trim() || row.text.length > 500) continue
     const ref = JSON.parse(row.transcriptRef)
     if (typeof ref.transcript !== 'string' || !Number.isSafeInteger(ref.seq) || ref.seq < 0
       || !same(JSON.parse(ref.transcript), { namespace, sessionId: row.sessionId })
       || key !== digest({ eventId: JSON.stringify([row.sessionId, ref.seq]), namespace })) {
-      throw new Error('invalid Self Runtime original source reference')
+      throw new CaptureRefusal('invalid Self Runtime original source reference')
     }
     recalled.push({ key, namespace, sessionId: row.sessionId, seq: ref.seq, text: row.text })
     if (recalled.length === 4) break
@@ -84,9 +84,14 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
   const path = (session, kind, key = null) => join(dir, `${digest(['synthetic-single', kind, cfg.namespace, session.id, key])}.json`)
   // A replacement credential or Runtime needs its own successful round.
   const labelPath = session => path(session, 'web-label', digest([cfg.runtimeDir, cfg.token]))
-  const fail = (session, phase) => {
-    emit('failure', { sessionId: session.id, status: 'failed', phase })
-    console.error(`[dsh-ai-soul] single-individual ${phase} failed; no unverified receipt or authority inferred`)
+  // Only this adapter's own refusals carry a surfaceable message. A foreign SDK or
+  // storage error may embed a credential, handle or host path, so it stays generic.
+  const reason = error => error instanceof CaptureRefusal ? error.message : 'receipt, authority or host persistence not confirmed'
+  const skippable = error => error instanceof CaptureRefusal && error.skipTurn
+  const fail = (session, phase, error = null, extra = {}) => {
+    const detail = reason(error)
+    emit('failure', { sessionId: session.id, status: 'failed', phase, reason: detail, ...extra })
+    console.error(`[dsh-ai-soul] single-individual ${phase} failed: ${detail}; no unverified receipt or authority inferred`)
   }
 
   async function readLabel(sessionId, web, signal) {
@@ -132,7 +137,7 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
   async function captureFlushedPrefix(session, snapshot, state, feedbackOnly = false) {
     const head = await readBinding(path(session, 'session'))
     if (!head) return
-    if (!same(head.identity, identity(session)) || !person(head.individualId)) throw new Error('unrecognized DSH session binding')
+    if (!same(head.identity, identity(session)) || !person(head.individualId)) throw new CaptureRefusal('unrecognized DSH session binding')
     const verified = { id: session.id, header: session.header, snapshotEvents: () => snapshot }
     // Both callers supply a host-confirmed durable prefix, not a notification hint.
     const flush = async () => true
@@ -141,56 +146,89 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
     }
     if (!feedbackOnly) {
       let start
+      const omitted = []
       for (const e of snapshot) {
         if (e.type === 'turn/start') start = e
-        if (e.type !== 'turn/end' || !start || e.data.turn !== start.data.turn || (state?.through ?? -1) >= e.seq) continue
-        const prior = await readBinding(path(session, 'turn', start.seq))
-        if (prior) {
-          if (!same(prior.identity, head.identity) || prior.route?.binding?.individualId !== head.individualId) throw new Error('unrecognized DSH round binding')
-          const human = snapshot.slice(start.seq + 1, e.seq).some(event => event.type === 'user/message' && event.data?.source?.kind === 'user')
-          if (human) {
-            const saveReplies = async rows => {
-              for (const reply of rows) await recordBinding(dir, path(session, 'reply', reply.seq), reply)
-              return true
-            }
-            const rows = await settleIndividualRound(client, prior.route, { session: verified, before: start.seq - 1, through: e.seq, flush, saveReplies })
-            publish(rows)
-            const admission = snapshot.slice(start.seq, e.seq).find(event => event.type === 'user/message'
-              && event.data?.source?.kind === 'runtime-context' && event.data.source.sections?.some(candidate =>
-                candidate?.name === section && typeof candidate?.text === 'string' && hash(candidate.text) === prior.contextHash))
-            emit('admission', { sessionId: session.id, individualId: head.individualId, turn: e.data.turn,
-              contextHash: prior.contextHash, admittedSeq: admission?.seq ?? null, providerDelivery: 'unobserved', modelUse: 'unverified' })
-          } else if (await client.finishRound(prior.route.binding.handle) !== null) throw new Error('empty DSH turn could not be closed')
-        } else if (snapshot.slice(start.seq + 1, e.seq).some(event => event.type === 'user/message' && event.data?.source?.kind === 'user')) {
-          throw new Error('observed input lacks an authorized round; refuses retrospective attribution')
+        if (e.type !== 'turn/end' || !start || e.data.turn !== start.data.turn) continue
+        const uncaptured = await readBinding(path(session, 'uncaptured', start.seq))
+        if (uncaptured) {
+          if (!same(uncaptured.identity, head.identity) || uncaptured.individualId !== head.individualId
+            || uncaptured.through !== e.seq) throw new CaptureRefusal('unrecognized DSH uncaptured round marker')
+          // A later settlement projects the whole prefix, so this boundary stays
+          // omitted even once capture has moved past it.
+          omitted.push([start.seq, e.seq])
+        }
+        if ((state?.through ?? -1) >= e.seq) continue
+        if (!uncaptured) {
+          const prior = await readBinding(path(session, 'turn', start.seq))
+          if (prior) {
+            if (!same(prior.identity, head.identity) || prior.route?.binding?.individualId !== head.individualId) throw new CaptureRefusal('unrecognized DSH round binding')
+            const human = snapshot.slice(start.seq + 1, e.seq).some(event => event.type === 'user/message' && event.data?.source?.kind === 'user')
+            if (human) {
+              const saveReplies = async rows => {
+                for (const reply of rows) await recordBinding(dir, path(session, 'reply', reply.seq), reply)
+                return true
+              }
+              try {
+                const rows = await settleIndividualRound(client, prior.route, { session: verified, before: start.seq - 1, through: e.seq, flush, saveReplies, omit: omitted })
+                publish(rows)
+                const admission = snapshot.slice(start.seq, e.seq).find(event => event.type === 'user/message'
+                  && event.data?.source?.kind === 'runtime-context' && event.data.source.sections?.some(candidate =>
+                    candidate?.name === section && typeof candidate?.text === 'string' && hash(candidate.text) === prior.contextHash))
+                emit('admission', { sessionId: session.id, individualId: head.individualId, turn: e.data.turn,
+                  contextHash: prior.contextHash, admittedSeq: admission?.seq ?? null, providerDelivery: 'unobserved', modelUse: 'unverified' })
+              } catch (error) {
+                if (!skippable(error)) throw error
+                // Every skippable refusal is raised before the first Runtime write, so
+                // closing the round drops no receipt. Retrying this identical prefix can
+                // never succeed; record the boundary so the session and replay move on.
+                if (await client.finishRound(prior.route.binding.handle) !== null) {
+                  throw new CaptureRefusal('Self Runtime round finish not confirmed for an uncapturable DSH turn')
+                }
+                await recordBinding(dir, path(session, 'uncaptured', start.seq), { identity: head.identity,
+                  individualId: head.individualId, turn: e.data.turn, start: start.seq, through: e.seq, reason: error.message })
+                fail(session, 'capture-skipped', error, { turn: e.data.turn, start: start.seq, through: e.seq })
+                omitted.push([start.seq, e.seq])
+              }
+            } else if (await client.finishRound(prior.route.binding.handle) !== null) throw new CaptureRefusal('empty DSH turn could not be closed')
+          } else if (snapshot.slice(start.seq + 1, e.seq).some(event => event.type === 'user/message' && event.data?.source?.kind === 'user')) {
+            throw new CaptureRefusal('observed input lacks an authorized round; refuses retrospective attribution')
+          }
         }
         if (state) state.through = e.seq
         start = undefined
       }
     }
-    const feedbackAfter = state?.feedbackThrough ?? -1
-    const targets = new Set()
-    const assistants = new Map()
-    for (const event of snapshot) {
-      if (event.type === 'assistant/message') assistants.set(event.data?.message?.id, event.seq)
-      if (event.seq <= feedbackAfter || !feedbackEvent(event)) continue
-      const target = event.type === 'feedback/message-put' ? event.data?.item?.messageId : event.data?.messageId
-      if (!id(target) || event.data.sessionId !== session.id || !assistants.has(target)) {
-        throw new Error('DSH feedback does not identify an earlier assistant message')
+    // Feedback is a separate narrow port over already-closed replies. Its refusal
+    // stays retryable here and must never gate admission of a later turn.
+    try {
+      const feedbackAfter = state?.feedbackThrough ?? -1
+      const targets = new Set()
+      const assistants = new Map()
+      for (const event of snapshot) {
+        if (event.type === 'assistant/message') assistants.set(event.data?.message?.id, event.seq)
+        if (event.seq <= feedbackAfter || !feedbackEvent(event)) continue
+        const target = event.type === 'feedback/message-put' ? event.data?.item?.messageId : event.data?.messageId
+        if (!id(target) || event.data.sessionId !== session.id || !assistants.has(target)) {
+          throw new CaptureRefusal('DSH feedback does not identify an earlier assistant message')
+        }
+        targets.add(assistants.get(target))
       }
-      targets.add(assistants.get(target))
+      // A live round must close before its feedback can be appended. Leave its notification pending until then.
+      if (state?.turn && [...targets].some(seq => seq >= state.turn.start)) return
+      const published = []
+      for (const seq of targets) {
+        const reply = await readBinding(path(session, 'reply', seq))
+        if (!reply || reply.seq !== seq || reply.individualId !== head.individualId) throw new CaptureRefusal('DSH feedback reply metadata is not available')
+        const rows = await appendClosedRoundFeedback(client, reply, { session: verified, flush })
+        published.push(...rows.filter(row => row.seq > feedbackAfter))
+      }
+      publish(published.sort((a, b) => a.seq - b.seq))
+      if (state) state.feedbackThrough = snapshot.at(-1)?.seq ?? -1
+    } catch (error) {
+      fail(session, feedbackOnly ? 'cold-feedback' : 'feedback', error)
+      return
     }
-    // A live round must close before its feedback can be appended. Leave its notification pending until then.
-    if (state?.turn && [...targets].some(seq => seq >= state.turn.start)) return
-    const published = []
-    for (const seq of targets) {
-      const reply = await readBinding(path(session, 'reply', seq))
-      if (!reply || reply.seq !== seq || reply.individualId !== head.individualId) throw new Error('DSH feedback reply metadata is not available')
-      const rows = await appendClosedRoundFeedback(client, reply, { session: verified, flush })
-      published.push(...rows.filter(row => row.seq > feedbackAfter))
-    }
-    publish(published.sort((a, b) => a.seq - b.seq))
-    if (state) state.feedbackThrough = snapshot.at(-1)?.seq ?? -1
     emit('capture', { sessionId: session.id, individualId: head.individualId, capturedThrough: snapshot.at(-1)?.seq ?? -1 })
   }
 
@@ -204,10 +242,10 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
           const snapshot = state.session.snapshotEvents()
           try {
             const flushed = await ctx.sessions.flush(state.session)
-            if (flushed !== true) throw new Error('DSH flush not confirmed')
+            if (flushed !== true) throw new CaptureRefusal('DSH flush not confirmed')
             await captureFlushedPrefix(state.session, snapshot, state)
             state.failed = false
-          } catch { state.failed = true; fail(state.session, 'capture') }
+          } catch (error) { state.failed = true; fail(state.session, 'capture', error) }
         }
       } finally { state.work = null }
     }))
@@ -237,18 +275,18 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
       const session = state.session, headPath = path(session, 'session')
       const transcript = session.snapshotEvents()
       const start = transcript.findLast(e => e.type === 'turn/start')
-      if (start?.data?.turn !== turn || state.failed || state.turn) throw new Error('DSH turn provenance is not ready')
+      if (start?.data?.turn !== turn || state.failed || state.turn) throw new CaptureRefusal('DSH turn provenance is not ready')
       signal?.throwIfAborted()
       const { individualId, generation } = await authorizedCandidate(client)
       const claim = { identity: identity(session), individualId }
       const stored = await readBinding(headPath)
-      if (stored !== null && !same(stored, claim)) throw new Error('DSH session belongs to a different binding')
+      if (stored !== null && !same(stored, claim)) throw new CaptureRefusal('DSH session belongs to a different binding')
       if (!stored && hasUnboundHistory(transcript.slice(0, start.seq))) {
-        throw new Error('Self Runtime does not adopt earlier DSH histories')
+        throw new CaptureRefusal('Self Runtime does not adopt earlier DSH histories')
       }
       const route = await prepareIndividualRound(client, { session, namespace: cfg.namespace, taskId: cfg.taskId,
         branchId: cfg.branchId, roundId: `dsh-turn-${start.seq}`, signal })
-      if (route.status !== 'bound' || route.binding.individualId !== individualId) throw new Error('DSH round has no matching individual grant')
+      if (route.status !== 'bound' || route.binding.individualId !== individualId) throw new CaptureRefusal('DSH round has no matching individual grant')
       const query = input.flatMap(m => m.content.filter(part => part.type === 'text').map(part => part.text)).join(' ').slice(0, 4096)
       const generated = await withSourceRecall(client, route, query)
       await recordBinding(dir, headPath, claim)
@@ -260,12 +298,12 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
       try {
         await recordBinding(dir, labelPath(session), { ...claim, generation })
         state.labelBlocked = false
-      } catch { fail(session, 'label') }
+      } catch (error) { fail(session, 'label', error) }
       signal?.throwIfAborted()
       state.turn = { number: turn, start: start.seq, generated }
       emit('generated', { sessionId: session.id, individualId, turn, individualVersion: route.binding.individualVersion,
         commitVersion: route.binding.commitVersion, ...recall })
-    } catch { state.labelBlocked = true; fail(state.session, 'admission'); return { kind: 'reject' } }
+    } catch (error) { state.labelBlocked = true; fail(state.session, 'admission', error); return { kind: 'reject' } }
     return next()
   })
   ctx.on('session/event', (session, event) => {
@@ -287,7 +325,7 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
       fail(session, 'cold-feedback')
       return
     }
-    return track(captureFlushedPrefix(session, events, null, true).catch(() => fail(session, 'cold-feedback')))
+    return track(captureFlushedPrefix(session, events, null, true).catch(error => fail(session, 'cold-feedback', error)))
   })
   ctx.on('agent/disposed', ({ agent }) => {
     if (active.get(agent.session.id)?.session === agent.session) active.delete(agent.session.id)

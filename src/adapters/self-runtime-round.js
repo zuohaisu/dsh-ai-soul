@@ -1,5 +1,5 @@
 import { compiledContext } from './self-runtime.js'
-import { hash, isDshRoot, projectDshObservations } from './self-runtime-events.js'
+import { CaptureRefusal, hash, isDshRoot, projectDshObservations } from './self-runtime-events.js'
 
 const label = value => typeof value === 'string' && value.length <= 256 && value.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(value)
 const version = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
@@ -9,7 +9,7 @@ const receiptOf = (individualId, namespace, sessionId, seq) => `experience:${ind
 const sourceOf = (namespace, sessionId) => JSON.stringify({ namespace, sessionId })
 function requireReceipt(receipt, expected, seq) {
   if (receipt?.status !== 'persisted' || receipt.receiptRef !== expected) {
-    throw new Error(`Self Runtime observation not confirmed at DSH seq ${seq}`)
+    throw new CaptureRefusal(`Self Runtime observation not confirmed at DSH seq ${seq}`)
   }
 }
 
@@ -62,27 +62,27 @@ export async function routeIndividualSubmission(client, input, openCleanSession)
  * admission, persists/reuses the original route, and must retain it on failure.
  * A later selection is not consulted. Feedback after finish is a separate port.
  */
-export async function settleIndividualRound(client, route, { session, before, through, flush, saveReplies }) {
+export async function settleIndividualRound(client, route, { session, before, through, flush, saveReplies, omit = [] }) {
   if (typeof client?.appendRoundReply !== 'function' || typeof saveReplies !== 'function') {
-    throw new Error('Self Runtime entry needs SDK 0.2.0 and durable host reply references')
+    throw new CaptureRefusal('Self Runtime entry needs SDK 0.2.0 and durable host reply references')
   }
   if (route?.status !== 'bound' || !isDshRoot(session) || session.id !== route.scope.sessionId
     || !Number.isSafeInteger(before) || before < -1 || !Number.isSafeInteger(through) || through <= before) {
-    throw new TypeError('invalid Self Runtime settlement scope')
+    throw new CaptureRefusal('invalid Self Runtime settlement scope', { skipTurn: true })
   }
   const original = session.snapshotEvents().slice(0, through + 1)
   const end = original.at(-1)
   const starts = original.slice(before + 1).filter(e => e.type === 'turn/start')
   if (end?.seq !== through || end.type !== 'turn/end' || starts.length !== 1 || !Number.isSafeInteger(end.data?.turn)
     || starts[0].data?.turn !== end.data.turn || original.slice(before + 1, through).some(e => e.type === 'turn/end')) {
-    throw new Error('Self Runtime settlement requires an exact single DSH turn boundary')
+    throw new CaptureRefusal('Self Runtime settlement requires an exact single DSH turn boundary', { skipTurn: true })
   }
-  if (await flush(session) !== true) throw new Error('DSH transcript persistence has not acknowledged flush')
+  if (await flush(session) !== true) throw new CaptureRefusal('DSH transcript persistence has not acknowledged flush')
   const { namespace, sessionId } = route.scope, { handle, individualId, individualVersion } = route.binding
   const transcript = sourceOf(namespace, sessionId)
   const scope = { ...route.scope, individualId, individualVersion, transcript }
-  const mapped = projectDshObservations(original, scope, { messageFeedback: false }).filter(row => row.seq > before)
-  if (!mapped.some(row => row.observation.event.kind === 'input')) throw new Error('DSH turn has no observed human input')
+  const mapped = projectDshObservations(original, scope, { messageFeedback: false, omit }).filter(row => row.seq > before)
+  if (!mapped.some(row => row.observation.event.kind === 'input')) throw new CaptureRefusal('DSH turn has no observed human input', { skipTurn: true })
   const receiptRefs = [], replies = []
   for (const { seq, type, observation } of mapped) {
     let receipt
@@ -93,14 +93,14 @@ export async function settleIndividualRound(client, route, { session, before, th
       replies.push(Object.freeze({ handle, individualId, namespace, sessionId, seq, messageId, replyRef: receipt.receiptRef }))
     } else {
       const result = await client.appendObservations(handle, [observation])
-      if (!Array.isArray(result?.receipts) || result.receipts.length !== 1) throw new Error('missing Self Runtime round receipt')
+      if (!Array.isArray(result?.receipts) || result.receipts.length !== 1) throw new CaptureRefusal('missing Self Runtime round receipt')
       receipt = result.receipts[0]
       requireReceipt(receipt, receiptOf(individualId, namespace, sessionId, seq), seq)
     }
     receiptRefs.push({ seq, type, receiptRef: receipt.receiptRef })
   }
-  if (replies.length && await saveReplies(Object.freeze(replies)) !== true) throw new Error('DSH reply references have not been durably retained')
-  if (await client.finishRound(handle) !== null) throw new Error('Self Runtime round finish not confirmed')
+  if (replies.length && await saveReplies(Object.freeze(replies)) !== true) throw new CaptureRefusal('DSH reply references have not been durably retained')
+  if (await client.finishRound(handle) !== null) throw new CaptureRefusal('Self Runtime round finish not confirmed')
   return receiptRefs
 }
 
