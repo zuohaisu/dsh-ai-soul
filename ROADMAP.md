@@ -9,7 +9,7 @@
 | 1. 接通 SDK | 在显式启用的合成 profile 中绑定个体、固定会话版本、注入上下文，并把有来源的消息、工具结果和反馈交回 SDK。 | 在真实隔离 DSH 安装候选包，核对宿主记录与持久化回执。最后一条事件只需一次通知即可落盘，重启重放无重复，错误绑定、撤销和回流失败可查。[插件接入 #426](https://github.com/zuohaisu/dsh-ai-soul/issues/426) |
 | 2. 做通正常 DSH 入口 | 使用 Runtime 授权自动接入一个明确绑定的个体。插件不展示个体列表，不提供创建、预览确认、切换或移除操作，不为切换改 dsh-TUI。 | 从正常 DSH 入口打开已授权的隔离 profile，自动接入预置的唯一合成个体，无需手改 profile 或选择。无明确授权时不注入、不追加，不回退旧 Store。正式账号登录另见 [self-model #54](https://github.com/zuohaisu/self-model/issues/54)。 |
 | 3. 验收插件 MVP | 在实际安装的 DSH 正常入口验收单个体闭环。 | 两个窗口各输入一条合成代号，重启后找回两条原文及各自来源；核对反馈、持久回执、重放去重，以及原会话固定原版本、新会话读取最新有效版本。[当前验收](docs/decisions/2026-11-26-dsh-environment-individual-selection.md#当前验收) |
-| 4. 交付可安装版本，退役旧路径 | 标明首个包含已验收 SDK 路径的插件版本、兼容 SDK／Runtime 与 DSH 版本，以及旧 profile 和公开 CLI／API 的处理方式。 | 从用户实际取得的发行包复验安装和核心流程。旧 Soul PoC 的退役由所有者亲验 #426 后启动；按确认方案诊断旧配置，以合成旧 Store 核对原数据完整性。[退役与兼容 #431](https://github.com/zuohaisu/dsh-ai-soul/issues/431) |
+| 4. 交付可安装版本，退役旧路径 | 标明候选版本与匹配的 SDK／Runtime 和 DSH，移除旧 Soul PoC 的运行路径与 CLI／API。 | 从实际候选包复验安装和主要流程，核对旧配置在访问存储前拒绝。所有者同意直接退役，自动绑定、双会话隔离及重启召回的所有者亲验仍待完成。[#431](https://github.com/zuohaisu/dsh-ai-soul/issues/431) · [退役决定](docs/adr/0006-retire-legacy-soul.md) |
 
 ## 当前进展 · 2026-12-02
 

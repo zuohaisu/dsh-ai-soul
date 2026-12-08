@@ -77,7 +77,7 @@ Examples:
 
 These remain under the normal PR + CI gate.
 
-Current examples include files such as `docs/quickstart.md`, `docs/runtime-verification.md`, `docs/application-profile-install.md`, and `docs/activation-before-interaction-runbook.md`, because repository tests currently read and assert their contents.
+The current quickstart and README are machine-coupled because `test/ordinary-user-quickstart.test.js` reads and asserts their contents.
 
 If classification is uncertain, treat the artifact as machine-coupled until dependency inspection proves otherwise.
 

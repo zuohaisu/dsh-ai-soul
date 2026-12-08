@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Retire the legacy Soul Store, CLI, JavaScript exports and DSH slash commands. The plugin requires explicit Self Runtime configuration. Legacy and mixed profiles fail before storage access. Existing operators can keep legacy data paired with their previously verified versions. [#431](https://github.com/zuohaisu/dsh-ai-soul/issues/431)
+
 ## 0.2.1-rc.1
 
 Third public prerelease candidate. A small additive release on the `0.2.x` line: two backward-compatible governed-cognition features. The package-level `exports`/`bin` surface is unchanged; prior behavior is preserved byte-for-byte wherever the new capabilities are not engaged.

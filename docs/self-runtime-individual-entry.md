@@ -24,10 +24,10 @@ The fixture preauthorizes two identities plus one unused creation slot, scoped t
 In a separate fresh private staging directory, set `SDK_TGZ` to the private `@self-model/runtime-sdk@0.2.0` package from [self-model PR #75](https://github.com/zuohaisu/self-model/pull/75), head `75814fbef53fd26ddb4d4d04647afab9fbfadb91`. Verify SHA-256 `c5dd76b8105b98ee182b55f5b35cd1a534fa0401c6d89fca3359f535aab76b04`. Seed a new entry fixture as above using the compiled upstream build from that revision. With Node 24 and pnpm on `PATH`, set `DSH_DIST` to the absolute directory of the installed DSH package. Use the package-name imports by copying the two test-only driver files beside the isolated profile's dependencies. The fixture disables the production `ai-soul` activation in this profile and supplies the host bridge itself; this is not a proposed deployment.
 
 ```sh
-npm pack --ignore-scripts --pack-destination "$STAGING"
+PLUGIN_TGZ="$STAGING/$(npm pack --ignore-scripts --pack-destination "$STAGING")"
 mkdir -m 700 "$STAGING/home"
 HOME="$STAGING/home" DSH_HOME="$STAGING/dsh" dsh plugin --profile sdk-minimal add --offline \
-  "$STAGING/dsh-ai-soul-0.2.1-rc.1.tgz" "$SDK_TGZ"
+  "$PLUGIN_TGZ" "$SDK_TGZ"
 cp experiments/self-runtime/{entry-host,entry-host-fixture}.mjs "$STAGING/dsh/profiles/sdk-minimal/"
 (cd "$STAGING" && node dsh/profiles/sdk-minimal/entry-host.mjs "$DSH_DIST")
 ```

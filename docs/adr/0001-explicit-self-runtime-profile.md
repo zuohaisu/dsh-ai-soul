@@ -2,6 +2,8 @@
 
 Accepted boundary for [#426](https://github.com/zuohaisu/dsh-ai-soul/issues/426), not evidence of user acceptance. See the [environment selection decision](../decisions/2026-11-26-dsh-environment-individual-selection.md).
 
+The initial mode-selection decision below predates [ADR 0006](0006-retire-legacy-soul.md), which removed the legacy mode.
+
 - The existing `ai-soul` entry point chooses exactly one mode. An explicit `selfRuntime` config is for an isolated synthetic profile only; legacy store and participant config cannot be combined with it. Failure never falls back to `FileSoulStore`. The legacy path remains unchanged for all other profiles. Samuel and #431 are out of scope.
 - The deployment operator provisions an already-authorized synthetic individual and scoped credential. The adapter imports the separately installed `@self-model/runtime-sdk` by package name. The private tarball is verified at installation, not distributed with the plugin. The adapter never opens the Runtime's state directory to read or write canonical records. The Runtime owns access checks, effective commits, binding, compilation and durable append. The plugin does not create grants, a catalog, or an individual.
 - DSH owns the raw transcript. Private adapter metadata remembers only which root transcript was bound by this installation and to what scope/version; it is not a catalog, new grant, transcript copy or state store. Unknown historical sessions cannot be retroactively attributed. A fork or child gets neither injected context nor canonical write access. DSH callbacks and raw event fields are observations, never credential or configuration sources.

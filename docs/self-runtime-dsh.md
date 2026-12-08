@@ -1,6 +1,6 @@
 # Synthetic Self Runtime on DSH
 
-[#426](https://github.com/zuohaisu/dsh-ai-soul/issues/426) validates the existing `dsh-ai-soul` plugin with a separately installed internal SDK in an isolated DSH profile. It does not change the ordinary Soul configuration, read or migrate a legacy Store, or use a real model. See the [ownership decision](adr/0001-explicit-self-runtime-profile.md) and [target user behavior](decisions/2026-11-26-dsh-environment-individual-selection.md).
+[#426](https://github.com/zuohaisu/dsh-ai-soul/issues/426) exercised the `dsh-ai-soul` plugin with a separately installed private SDK, a synthetic grant and a scripted provider in an isolated DSH profile. The current plugin requires an explicit Self Runtime configuration. See the [retirement decision](adr/0006-retire-legacy-soul.md) and [target user behavior](decisions/2026-11-26-dsh-environment-individual-selection.md).
 
 ## Explicit-binding operator configuration (`synthetic`)
 
@@ -24,7 +24,7 @@ Provide the existing scoped synthetic credential in `DSH_SOUL_SELF_RUNTIME_TOKEN
 
 New v4 root sessions bind before DSH admits work. Reattaching an adapter-owned session checks the original host identity and SDK versions; an earlier unrelated conversation cannot be retroactively attributed. Forks and subagents are not bound or injected. The adapter compiles session-level context with an empty query; it does not yet do cross-session live recall or treat transcripts as a second memory index. Opening a new DSH session requests a new binding. The local SDK v1 fixture can cache an effective head until its service exits; hot adoption of an external governance update is not asserted. Resuming the original session never requests a version switch.
 
-`/self-runtime-status` is read-only on surfaces with the DSH commands service. The adapter also emits `ai-soul/self-runtime-{generated,receipt,capture,failure}`. `admittedSeq` is a matching DSH transcript section, not a provider acknowledgement; `providerDelivery` and `modelUse` remain unobserved/unverified in plugin status. Events are scheduled after the fire-and-forget callback, include only a supported v4 root prefix, and advance only after DSH flush and matching Runtime receipts. A notification arriving as the capture worker finishes still schedules capture without waiting for another host event. Recovery replays the original prefix on reattach; other dormant sessions (including cold feedback until reattach) are not continuously scanned. Unsupported events, malformed sources or over-budget observations never generate partial/misattributed evidence. A refusal the adapter raises itself before any Runtime write closes that turn's round, durably records the boundary as uncaptured and reports it, so the same session keeps admitting later turns; later settlements omit only that recorded range. Unconfirmed flush, mismatched receipts, unrecognized authority and storage or SDK failures stay fail-closed and retryable and still gate admission, and a feedback refusal is reported separately without gating a later turn. Failure diagnostics carry only the adapter's own static refusal text, never session content, credentials, handles or raw stacks. [Recovery decision](adr/0005-capture-failure-recovery.md). Tool recovery records the fact that a result is unknown, not that an action succeeded.
+`/self-runtime-status` is read-only on surfaces with the DSH commands service. The adapter also emits `ai-soul/self-runtime-{generated,receipt,capture,failure}`. `admittedSeq` is a matching DSH transcript section, not a provider acknowledgement; `providerDelivery` and `modelUse` remain unobserved/unverified in plugin status. Events are scheduled after the fire-and-forget callback, include only a supported v4 root prefix, and advance only after DSH flush and matching Runtime receipts. A notification arriving as the capture worker finishes still schedules capture without waiting for another host event. Recovery replays the original prefix on reattach; other dormant sessions (including cold feedback until reattach) are not continuously scanned. Unsupported events, malformed sources or over-budget observations never generate partial/misattributed evidence.
 
 ## Explicit-binding reproduction (not first-use UX)
 
@@ -32,11 +32,11 @@ New v4 root sessions bind before DSH admits work. Reattaching an adapter-owned s
 2. On the test machine prepare an empty, private staging directory and a new synthetic home. With Node 24 and pnpm on `PATH`, use the **installed** DSH CLI (`0.2.1-rc.2` tested). Set `DSH_DIST` to the root of that DSH npm installation (contains `lib/bin.js`), `SDK_TGZ` to the verified absolute package path and `STAGING` to the absolute staging directory. Use an isolated `HOME` and no real model environment. From this worktree:
 
    ```sh
-   npm pack --ignore-scripts --pack-destination "$STAGING"
+   PLUGIN_TGZ="$STAGING/$(npm pack --ignore-scripts --pack-destination "$STAGING")"
    node experiments/self-runtime/seed.mjs "$UPSTREAM_CONTAINER_DIST" "$STAGING/fixture"
    mkdir -m 700 "$STAGING/home"
    HOME="$STAGING/home" DSH_HOME="$STAGING/dsh" dsh plugin --profile sdk-minimal add --offline \
-     "$STAGING/dsh-ai-soul-0.2.1-rc.1.tgz" "$SDK_TGZ"
+     "$PLUGIN_TGZ" "$SDK_TGZ"
    DRIVER="$PWD/experiments/self-runtime/drive.mjs"
    (cd "$STAGING" && node "$DRIVER" "$DSH_DIST" both acceptance)
    (cd "$STAGING" && node "$DRIVER" "$DSH_DIST" deny acceptance)
@@ -52,16 +52,18 @@ New v4 root sessions bind before DSH admits work. Reattaching an adapter-owned s
 
 ## Single-individual engineering reproduction (`synthetic-single`)
 
-Use the same isolation as above, but use a separate empty staging directory, set `mode: synthetic-single` and omit `individualId`. The synthetic operator provisions the grant and its one selected individual; the plugin cannot create, select or switch it. The driver sets up the adapter profile overlay. Obtain the private SDK `0.2.0` from the authorized [self-model PR #75](https://github.com/zuohaisu/self-model/pull/75) build, head `75814fbef53fd26ddb4d4d04647afab9fbfadb91`. Verify SHA-256 `c5dd76b8105b98ee182b55f5b35cd1a534fa0401c6d89fca3359f535aab76b04` and use the matching build's `container/dist` to seed. With no real credentials or other processes using staging:
+Use the same isolation as above, but use a separate empty staging directory, set `mode: synthetic-single` and omit `individualId`. The synthetic operator provisions the grant and its one selected individual; the plugin cannot create, select or switch it. The driver sets up the adapter profile overlay. Obtain the private SDK `0.2.0` from the authorized [self-model PR #75](https://github.com/zuohaisu/self-model/pull/75) build, head `75814fbef53fd26ddb4d4d04647afab9fbfadb91`. Verify SHA-256 `c5dd76b8105b98ee182b55f5b35cd1a534fa0401c6d89fca3359f535aab76b04` and use the matching build's `container/dist` to seed. The single-individual adapter recovers capture failures per turn. A refusal the adapter raises itself before any Runtime write closes that turn's round, durably records the boundary as uncaptured and reports it, so the same session keeps admitting later turns; later settlements omit only that recorded range. Unconfirmed flush, mismatched receipts, unrecognized authority and storage or SDK failures stay fail-closed and retryable and still gate admission, and a feedback refusal is reported separately without gating a later turn. Failure diagnostics carry only the adapter's own static refusal text, never session content, credentials, handles or raw stacks. [Recovery decision](adr/0005-capture-failure-recovery.md). Tool recovery records the fact that a result is unknown, not that an action succeeded.
+
+With no real credentials or other processes using staging:
 
 ```sh
 umask 077
 ROOT="$PWD"  # this worktree, before cd
-npm pack --ignore-scripts --pack-destination "$STAGING"
+PLUGIN_TGZ="$STAGING/$(npm pack --ignore-scripts --pack-destination "$STAGING")"
 node experiments/self-runtime/seed.mjs "$UPSTREAM_CONTAINER_DIST" "$STAGING/fixture" --single-individual
 mkdir -m 700 "$STAGING/home"
 HOME="$STAGING/home" DSH_HOME="$STAGING/dsh" dsh plugin --profile sdk-minimal add --offline \
-  "$STAGING/dsh-ai-soul-0.2.1-rc.1.tgz" "$SDK_TGZ"
+  "$PLUGIN_TGZ" "$SDK_TGZ"
 PROFILE="$STAGING/dsh/profiles/sdk-minimal"
 cp experiments/self-runtime/provision-single.mjs "$PROFILE/"
 node "$PROFILE/provision-single.mjs" "$STAGING/fixture"
