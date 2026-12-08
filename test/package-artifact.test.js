@@ -33,13 +33,6 @@ test("npm package artifact contains every declared ordinary-user entry point", a
 
   const artifactFiles = new Set(packReport[0].files.map(({ path }) => path));
 
-  for (const [command, target] of Object.entries(packageJson.bin ?? {})) {
-    assert.ok(
-      artifactFiles.has(packagePath(target)),
-      `packed artifact is missing bin target for ${command}: ${target}`,
-    );
-  }
-
   for (const [exportName, target] of Object.entries(packageJson.exports ?? {})) {
     if (typeof target !== "string" || !target.startsWith("./")) continue;
 
@@ -55,4 +48,10 @@ test("npm package artifact contains every declared ordinary-user entry point", a
     artifactFiles.has(packagePath(bundlePatch)),
     `packed artifact is missing DSH bundle patch: ${bundlePatch}`,
   );
+  const patch = await readFile(resolve(repoRoot, bundlePatch), "utf8");
+  assert.match(patch, /- id: ai-soul\n\s+name: dsh-ai-soul/);
+  assert.deepEqual(packageJson.dsh.client, {
+    platform: "web",
+    inject: ["@deepseek-ai/dsh-client-ui-conversation"],
+  });
 });

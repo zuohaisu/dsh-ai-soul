@@ -20,16 +20,15 @@ check 对声明的入口做语法检查并运行 Node 测试。暂存后用 `git
 
 | 变更 | 可直接运行的聚焦回归 | 观察什么 |
 |---|---|---|
-| 身份治理或事件捕获 | `node --test test/state-transition.test.js test/runtime-event-boundary.test.js` | 有来源事件可转成 Experience，缺少来源须拒绝；捕获本身不改规范状态；应用提案须通过治理。 |
-| 导入、核对、晋升 | `node --test test/lifecycle-import-promotion-cli.test.js test/lifecycle-import-repeatable-provenance.test.js` | 接受后产生待审提案，拒绝未接受主张与隐式目标；重复导入保留来源。 |
-| 包安装或 profile | `node --test test/profile-preflight.test.js test/profile-preflight-installed.test.js` | 分别检查包与 Soul 的可加载性、应用就绪性及失败诊断。 |
-| 运行证据或选择性成长 | `node --test test/selective-growth-runtime-evidence.test.js` | 用合成记录分别触发完整、证据缺失、观察反例；检查独立审核、负对照及下一轮使用。 |
+| 事件捕获和会话准入 | `node --test test/dsh-self-runtime{,-single}.test.js` | 检查逐轮准入、来源、持久回执、失败关闭及重放。 |
+| 包安装或 profile | `node --test test/package-artifact.test.js test/release-package.test.js test/dsh-retired-soul-config.test.js` | 检查实际包导出、两个 SDK 模式的入口和旧配置的拒绝时机。 |
+| Web 身份 | `node --test test/web-individual-label.test.js test/dsh-self-runtime-single.test.js` | 检查当前根会话授权、会话切换及失败清空。 |
 
 行为变化覆盖正例、非法／缺失输入、授权分支和状态转换；修复先复现并加回归。涉及持久化按风险查重复、并发、中断和恢复，记录故障前后已发生的副作用。涉及外部系统时保留超时、失败与未知结果。
 
 ## 运行证据与结论
 
-单元测试说明代码在给定输入下的行为；合成记录可验证证据格式和判定逻辑。preflight 报告指定 profile 的配置及就绪检查。若验收涉及真实 DSH，要按协议分别观察插件激活、应用 surface 可用及新会话中模型可见的 Soul 上下文。选择性成长另需正反交互、独立审查、持久变化和下一轮实际表现。只声明本次观察到的层级。[真实宿主验证](docs/runtime-verification.md) · [选择性成长协议](docs/selective-growth-runtime-proof.md)
+单元测试说明代码在给定输入下的行为。真机验收分别记录插件激活、应用界面、授权绑定、宿主注入、持久回执、provider 送达及模型实际使用。脚本 provider 只能证明送达。结果按本次观察到的层级记录。[真实宿主验证](docs/self-runtime-dsh.md)
 
 在原 PR 正文维护受检 base/head、环境、验收映射、命令与真实结果；发现写复现条件、预期、实际、影响及修复后回归。每项区分通过、失败、跳过和证据不足，说明原因与残余风险。推送后跟踪当前 head 对应的 PR CI 至终态，记录检查链接；head 更新后重新核对。Issue 留验收结论和交付链接。
 
@@ -37,7 +36,7 @@ check 对声明的入口做语法检查并运行 Node 测试。暂存后用 `git
 
 1. 合并前确认最新 PR 提交的 CI 已通过。若 base 已有影响相同功能的变更，先同步并复验。预发布使用已合并且通过检查的代码，owner 授权打与包版本一致的预发布标签。
 2. 打开该标签的 Publish npm prerelease 运行，下载并解压 candidate 制品。记录运行 ID、提交、目标 DSH Web 版本与本地 tgz 的 SHA-512（macOS 可用 `shasum -a 512 <包路径>`），与运行摘要比对。
-3. 在隔离的 Web profile 安装这个 tgz，创建合成 Soul 并重启。确认 ai-soul 初始化成功，从 Web 分别执行 `/soul-status`、`/soul-context`、`/soul-review list`，记录结果。#427 的目标宿主为 0.2.1-rc.2。任一步失败或缺证时暂停发布。
+3. 在隔离的 Web profile 安装这个 tgz 和匹配的已验证 SDK，配置预授权合成个体。从 Web 核对首次授权绑定、当前会话标签、切换清空、持久回执及 Runtime 重启后带来源的召回。任一步失败或缺证时暂停发布。[Self Runtime 隔离流程](docs/self-runtime-dsh.md)
 4. owner 授权发布后，使用同一标签执行 `gh workflow run publish-npm.yml --ref <标签> -f candidate_run=<运行ID> -f tested_sha512=<实测摘要>`。工作流核对来源与摘要，发布下载的 tgz 到 npm next。制品过期或修复代码后需重新生成并验收候选包。
 
 修改预发布工作流时，运行 `ruby .github/tests/prerelease_test.rb` 验证候选包来源和摘要的通过与拒绝路径。

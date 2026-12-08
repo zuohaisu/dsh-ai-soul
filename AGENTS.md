@@ -52,7 +52,7 @@ PR 正文维护交付摘要、验收到实现的映射、验证命令与真实�
 
 ## 7. 架构边界
 
-运行事件经 DSH Adapter 翻译为宿主无关的操作，再进入 Soul Core 与 Soul Store。Core 内部模块可自由依赖，禁止从适配器导入或引入 DSH 专属类型，无层数／文件大小指标。审查时核对实际导入；发现违反边界须建跟踪 Issue。经验进入有来源的提案，经过评估和显式状态转换才能改变身份；CLI 和 adapter 禁止绕过治理直接修改身份字段。[架构](docs/architecture.md) · [状态转换](src/core/state-transition.js)
+运行事件经 DSH Adapter 投影为带原始来源的观察，再提交给 Self Runtime。个体、授权、规范状态和治理归上游。审查时核对实际导入及职责，发现违反边界须建跟踪 Issue。Adapter 禁止绕过上游治理修改身份。[架构](docs/architecture.md) · [接入决定](docs/adr/0001-explicit-self-runtime-profile.md)
 
 改变模块归属、依赖方向、信任边界或 Soul 状态 schema，实施前须在 docs/adr/ 写决策记录（首次需要时创建）。在现行架构／产品文档更新当前结论，在 docs/evolution/ 保留历史理由。
 
