@@ -22,8 +22,8 @@ async function setup(t, list = allowed) {
   const log = [], hooks = new Map(), rows = [], sections = [], stored = []
   const session = { id: 'fixture-root', header: { version: 4, id: 'fixture-root', isSeeded: false, createdAt: 0 }, snapshotEvents: () => [...log] }
   const agent = { session, ctx: { systemPrompt: { context: sec => sections.push(sec) } } }
-  let labelRoute
-  const web = { connection: { fetch: { register: route => { labelRoute = route } } },
+  const routes = new Map()
+  const web = { connection: { fetch: { register: route => { routes.set(route.path, route) } } },
     sessionPersistence: { stat: async id => id === session.id ? { header: session.header } : undefined } }
   const commands = new Map()
   const commandsService = { register: definition => commands.set(definition.name, definition) }
@@ -53,7 +53,7 @@ async function setup(t, list = allowed) {
   mountSingleIndividual(ctx, cfg, dir, client)
   t.after(async () => { hooks.get('dispose')(); await rm(dir, { recursive: true, force: true }) })
   await hooks.get('agent/created')({ agent })
-  return { agent, log, rows, sections, stored, hooks, client, ctx, feedback, labelRoute, web, commands }
+  return { agent, log, rows, sections, stored, hooks, client, ctx, feedback, routes, web, commands }
 }
 
 const evidence = (f, kind) => f.rows.filter(row => row.name.endsWith(`-${kind}`)).map(row => row.row)
@@ -101,12 +101,13 @@ test('unique selected grant is authoritative, not list order, an empty slot or a
 test('Web label reads only the addressed durable root binding and a current matching grant', async t => {
   const list = { ...allowed, candidates: [{ individualId: 'fixture-one', name: 'Cedar' }] }
   const f = await setup(t, list)
+  const route = f.routes.get('/api/ai-soul.individual-label')
   const read = async (id = f.agent.session.id) => {
-    const response = await f.labelRoute.fetch(new Request(`https://fixture.invalid/api/ai-soul.individual-label?sessionId=${id}`))
+    const response = await route.fetch(new Request(`https://fixture.invalid/api/ai-soul.individual-label?sessionId=${id}`))
     assert.equal(response.headers.get('cache-control'), 'no-store')
     return response.json()
   }
-  assert.equal(f.labelRoute.path, '/api/ai-soul.individual-label')
+  assert.equal(route.path, '/api/ai-soul.individual-label')
   assert.deepEqual(await read(), { name: null })
   let release
   f.client.beginRound = () => new Promise(resolve => { release = () => resolve(binding) })
@@ -460,7 +461,7 @@ test('live feedback waits for flush and refuses to acknowledge a missing earlier
 })
 
 const labelOf = async (f, id = f.agent.session.id) => {
-  const response = await f.labelRoute.fetch(new Request(`https://fixture.invalid/api/ai-soul.individual-label?sessionId=${id}`))
+  const response = await f.routes.get('/api/ai-soul.individual-label').fetch(new Request(`https://fixture.invalid/api/ai-soul.individual-label?sessionId=${id}`))
   return (await response.json()).name
 }
 
@@ -495,4 +496,33 @@ test('the rename command forwards the owner name and leaves the label to the Run
   assert.equal(failed.kind, 'error')
   assert.equal(JSON.stringify(failed).includes('secret'), false)
   assert.equal(await labelOf(f), 'Juniper  Meridian')
+})
+
+test('the Web rename route forwards an authorized name and refuses everything else', async t => {
+  const list = { ...allowed, candidates: [{ individualId: 'fixture-one', name: 'Cedar' }] }
+  const f = await setup(t, list)
+  await settle(f)
+  const route = f.routes.get('/api/ai-soul.rename')
+  assert.equal(route.path, '/api/ai-soul.rename')
+  const call = body => route.fetch(new Request('https://fixture.invalid/api/ai-soul.rename', { method: 'POST', body: JSON.stringify(body) }))
+  assert.equal((await call({ sessionId: f.agent.session.id, name: '   ' })).status, 400)
+  assert.equal((await call({ sessionId: f.agent.session.id, name: 'x'.repeat(101) })).status, 400)
+  assert.equal((await call({ sessionId: 'other-session', name: 'Juniper' })).status, 403)
+  assert.equal((await call({ sessionId: f.agent.session.id })).status, 400)
+  const calls = []
+  f.client.renameIndividual = async (individualId, name) => { calls.push([individualId, name]); return { individualId, name } }
+  const renamed = await call({ sessionId: f.agent.session.id, name: ' Juniper ' })
+  assert.equal(renamed.status, 200)
+  assert.deepEqual(await renamed.json(), { status: 'renamed', name: 'Juniper' })
+  assert.deepEqual(calls, [['fixture-one', 'Juniper']])
+  assert.deepEqual(await (await f.routes.get('/api/ai-soul.individual-label').fetch(
+    new Request(`https://fixture.invalid/api/ai-soul.individual-label?sessionId=${f.agent.session.id}`))).json(), { name: 'Cedar' })
+  f.client.renameIndividual = async () => { throw Object.assign(new Error('grant missing rename capability'), { code: 'FORBIDDEN' }) }
+  const denied = await call({ sessionId: f.agent.session.id, name: 'Later' })
+  assert.equal(denied.status, 403)
+  assert.equal(JSON.stringify(await denied.json()).includes('grant missing'), false)
+  f.client.renameIndividual = async () => { throw Object.assign(new Error('secret /path'), { code: 'STORAGE' }) }
+  const failed = await call({ sessionId: f.agent.session.id, name: 'Later' })
+  assert.equal(failed.status, 409)
+  assert.equal(JSON.stringify(await failed.json()).includes('secret'), false)
 })

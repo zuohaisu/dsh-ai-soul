@@ -95,7 +95,9 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
     console.error(`[dsh-ai-soul] single-individual ${phase} failed: ${detail}; no unverified receipt or authority inferred`)
   }
 
-  async function readLabel(sessionId, web, signal) {
+  // One authorization chain for every naming route: root session, durable proof of
+  // this session's binding, and the grant's current individual/generation.
+  async function authorized(sessionId, web, signal) {
     const live = active.get(sessionId)
     const header = live?.session.header ?? (await web.sessionPersistence.stat(sessionId, { signal }))?.header
     const session = { id: sessionId, header }
@@ -105,6 +107,13 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
     const candidate = await authorizedCandidate(client)
     if (disposing || active.get(sessionId) !== live || live?.labelBlocked || live?.failed
       || proof.individualId !== candidate.individualId || proof.generation !== candidate.generation) return null
+    return { session, proof, candidate }
+  }
+
+  async function readLabel(sessionId, web, signal) {
+    const target = await authorized(sessionId, web, signal)
+    if (!target) return null
+    const { candidate } = target
     if (candidate.name === null) return 'Unnamed individual'
     return typeof candidate.name === 'string' && candidate.name.trim() && candidate.name.length <= 100
       && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(candidate.name) ? candidate.name.trim() : null
@@ -125,6 +134,33 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
           } catch { /* Unavailable authorization or storage has no displayable name. */ }
         }
         return Response.json({ name }, { headers: { 'Cache-Control': 'no-store' } })
+      },
+    })
+    // The header button uses the same authorization as the label it replaces.
+    web.connection.fetch.register({
+      path: '/api/ai-soul.rename', methods: ['POST'], requestBody: 'buffered',
+      fetch: async request => {
+        const refuse = (status, message) => Response.json({ status: 'error', message },
+          { status, headers: { 'Cache-Control': 'no-store' } })
+        let body
+        try { body = await request.json() } catch { return refuse(400, 'Invalid request.') }
+        const sessionId = body?.sessionId, raw = body?.name
+        if (typeof sessionId !== 'string' || !/^[\w-]{1,128}$/.test(sessionId) || typeof raw !== 'string') return refuse(400, 'Invalid request.')
+        const name = raw.trim()
+        if (name === '' || name.length > 100 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)) return refuse(400, 'The name must be 1-100 visible characters.')
+        if (disposing) return refuse(403, 'Unavailable.')
+        let target
+        try { target = await authorized(sessionId, web, request.signal) } catch { return refuse(403, 'Not authorized.') }
+        if (!target) return refuse(403, 'Not authorized.')
+        try {
+          const renamed = await client.renameIndividual(target.candidate.individualId, name)
+          if (typeof renamed?.name !== 'string' || renamed.name === '') return refuse(409, 'Rename was not confirmed; the name is unchanged.')
+          return Response.json({ status: 'renamed', name: renamed.name }, { headers: { 'Cache-Control': 'no-store' } })
+        } catch (error) {
+          if (error?.code === 'FORBIDDEN') return refuse(403, 'This installation is not authorized to rename the individual.')
+          if (error?.code === 'INVALID_REQUEST') return refuse(400, 'The name must be 1-100 visible characters.')
+          return refuse(409, 'Rename failed; the name is unchanged.')
+        }
       },
     })
   })

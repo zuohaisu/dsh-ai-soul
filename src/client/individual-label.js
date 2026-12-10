@@ -35,9 +35,35 @@ window.__ModuleLoader__.load({
           clearTimeout(timer)
         }
       }, [sessionId])
-      return name ? createElement('span', {
-        title: name, 'data-ai-soul-individual': '',
-        style: { fontSize: '0.8em', opacity: 0.72, maxWidth: '12em', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+
+      // The Runtime owns the name; this control only forwards the owner's input.
+      async function rename() {
+        if (typeof window.prompt !== 'function') return
+        const answer = window.prompt('个体名称', typeof name === 'string' ? name : '')
+        if (answer === null) return
+        const next = answer.trim()
+        if (next === '' || next === name) return
+        try {
+          const response = await fetch('api/ai-soul.rename', {
+            method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId, name: next }),
+          })
+          const result = await response.json().catch(() => null)
+          if (response.ok && result?.status === 'renamed' && typeof result.name === 'string') {
+            setName(result.name)
+            return
+          }
+          if (typeof window.alert === 'function') window.alert(result?.message ?? '改名失败')
+        } catch {
+          if (typeof window.alert === 'function') window.alert('改名失败')
+        }
+      }
+
+      return name ? createElement('button', {
+        type: 'button', title: `改名：${name}`, 'data-ai-soul-individual': '', onClick: rename,
+        style: { all: 'unset', cursor: 'pointer', fontSize: '0.8em', opacity: 0.72,
+          maxWidth: '12em', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
       }, name) : null
     }
 
