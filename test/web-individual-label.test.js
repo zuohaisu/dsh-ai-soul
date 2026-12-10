@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm'
 
 async function mount() {
   const requests = [], alerts = [], prompts = []
-  let component, cleanup, resolveRead, retry, post = null, promptAnswer = null
+  let component, cleanup, resolveRead, retry, post = null, promptAnswer = null, profileResponse = null
   const states = []
   let cursor = 0
   let captured = []
@@ -37,6 +37,7 @@ async function mount() {
       const call = { url: String(url), options }
       requests.push(call)
       if (call.url.startsWith('api/ai-soul.rename')) return Promise.resolve(post)
+      if (call.url.startsWith('api/ai-soul.profile')) return Promise.resolve(profileResponse)
       return new Promise(resolve => { resolveRead = resolve })
     },
   })
@@ -58,11 +59,22 @@ async function mount() {
     requests, alerts, prompts, render, open,
     cleanup: () => cleanup(), retry: () => retry, resolve: value => resolveRead(value),
     answer: value => { promptAnswer = value }, respond: value => { post = value },
+    profile: value => { profileResponse = value },
   }
 }
 
 const tick = () => new Promise(resolve => setImmediate(resolve))
-const textOf = node => (node?.props?.children ?? []).filter(child => typeof child === 'string').join('')
+const textOf = node => Array.isArray(node) ? node.map(textOf).join('')
+  : typeof node === 'string' ? node : textOf(node?.props?.children ?? [])
+const find = (node, predicate) => {
+  if (!node || typeof node !== 'object') return null
+  if (predicate(node)) return node
+  for (const child of node.props?.children ?? []) {
+    const hit = find(child, predicate)
+    if (hit) return hit
+  }
+  return null
+}
 
 test('the header label keys to the session, aborts on close and stops on 404', async () => {
   const m = await mount()
@@ -70,7 +82,7 @@ test('the header label keys to the session, aborts on close and stops on 404', a
   assert.equal(m.requests[0].url, 'api/ai-soul.individual-label?sessionId=session')
   m.resolve(Response.json({ name: 'Cedar' }))
   await tick()
-  assert.equal(textOf(m.render().tree), 'Cedar')
+  assert.equal(textOf(find(m.render().tree, node => node.props?.['data-ai-soul-individual'] !== undefined)), 'Cedar')
   m.cleanup()
   assert.equal(m.requests[0].options.signal.aborted, true)
   m.open()
@@ -87,16 +99,16 @@ test('clicking the header name prompts, posts and shows the Runtime-confirmed na
   m.resolve(Response.json({ name: 'Cedar' }))
   await tick()
   const tree = m.render().tree
+  const nameButton = find(tree, node => node.props?.['data-ai-soul-individual'] !== undefined)
   m.answer('  Juniper  ')
   m.respond(Response.json({ status: 'renamed', name: 'Juniper' }))
-  await tree.props.onClick()
+  await nameButton.props.onClick()
   assert.deepEqual(m.prompts.at(-1), ['个体名称', 'Cedar'])
   const post = m.requests.at(-1)
   assert.equal(post.url, 'api/ai-soul.rename')
   assert.equal(post.options.method, 'POST')
   assert.deepEqual(JSON.parse(post.options.body), { sessionId: 'session', name: 'Juniper' })
-  const after = m.render().tree
-  assert.equal(after.type, 'button')
+  const after = find(m.render().tree, node => node.props?.['data-ai-soul-individual'] !== undefined)
   assert.equal(textOf(after), 'Juniper')
 })
 
@@ -106,12 +118,30 @@ test('a cancelled prompt sends nothing and a refusal is surfaced without changin
   m.resolve(Response.json({ name: 'Cedar' }))
   await tick()
   const tree = m.render().tree
+  const nameButton = find(tree, node => node.props?.['data-ai-soul-individual'] !== undefined)
   m.answer(null)
-  await tree.props.onClick()
+  await nameButton.props.onClick()
   assert.equal(m.requests.length, 1, 'cancel sends no rename request')
   m.answer('Later')
   m.respond(Response.json({ status: 'error', message: 'Not authorized.' }, { status: 403 }))
-  await tree.props.onClick()
+  await nameButton.props.onClick()
   assert.deepEqual(m.alerts, ['Not authorized.'])
-  assert.equal(textOf(m.render().tree), 'Cedar')
+  assert.equal(textOf(find(m.render().tree, node => node.props?.['data-ai-soul-individual'] !== undefined)), 'Cedar')
+})
+
+test('the profile control opens a read-only panel with the admitted snapshot', async () => {
+  const m = await mount()
+  m.open()
+  m.resolve(Response.json({ name: 'Cedar' }))
+  await tick()
+  const tree = m.render().tree
+  const toggle = find(tree, node => node.props?.['data-ai-soul-profile'] !== undefined)
+  m.profile(Response.json({ available: true, individualId: 'isolated-individual', revision: 3,
+    capturedAt: '2026-12-10T07:48:16.726Z', text: 'Individual context v1\nIndividual: isolated-individual\nRevision: 3' }))
+  await toggle.props.onClick()
+  const panel = find(m.render().tree, node => node.props?.['data-ai-soul-profile-panel'] !== undefined)
+  assert.ok(panel)
+  assert.match(textOf(panel), /Revision 3/)
+  assert.match(textOf(panel), /Individual context v1/)
+  assert.equal(m.requests.at(-1).url, 'api/ai-soul.profile?sessionId=session')
 })

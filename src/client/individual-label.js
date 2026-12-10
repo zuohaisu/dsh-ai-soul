@@ -4,9 +4,13 @@ window.__ModuleLoader__.load({
   factory(require) {
     const { createElement, useEffect, useState } = require('react')
     const slot = 'conversation.session.header.utilities'
+    const FACE = { all: 'unset', cursor: 'pointer', fontSize: '0.8em', opacity: 0.72,
+      maxWidth: '12em', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }
 
     function Label({ sessionId }) {
       const [name, setName] = useState(null)
+      const [open, setOpen] = useState(false)
+      const [profile, setProfile] = useState(null)
       useEffect(() => {
         const lifetime = new AbortController()
         let timer
@@ -60,11 +64,52 @@ window.__ModuleLoader__.load({
         }
       }
 
-      return name ? createElement('button', {
-        type: 'button', title: `改名：${name}`, 'data-ai-soul-individual': '', onClick: rename,
-        style: { all: 'unset', cursor: 'pointer', fontSize: '0.8em', opacity: 0.72,
-          maxWidth: '12em', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-      }, name) : null
+      // Read-only view of the block the model actually received at admission.
+      async function toggleProfile() {
+        if (open) {
+          setOpen(false)
+          return
+        }
+        setOpen(true)
+        setProfile(null)
+        try {
+          const query = new URLSearchParams({ sessionId })
+          const response = await fetch(`api/ai-soul.profile?${query}`, {
+            credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+            signal: AbortSignal.timeout(4000),
+          })
+          const result = response.ok ? await response.json() : null
+          setProfile(result && typeof result === 'object' ? result : { available: false })
+        } catch {
+          setProfile({ available: false })
+        }
+      }
+
+      if (!name) return null
+      return createElement('span', {
+        style: { position: 'relative', display: 'inline-flex', alignItems: 'center', gap: '0.25em' },
+      },
+      createElement('button', {
+        type: 'button', title: `改名：${name}`, 'data-ai-soul-individual': '', onClick: rename, style: FACE,
+      }, name),
+      createElement('button', {
+        type: 'button', title: '查看 Soul Profile', 'data-ai-soul-profile': '', onClick: toggleProfile,
+        style: { all: 'unset', cursor: 'pointer', fontSize: '0.8em', opacity: 0.72, padding: '0 0.2em' },
+      }, '⋯'),
+      open ? createElement('span', {
+        'data-ai-soul-profile-panel': '', role: 'status',
+        style: { position: 'absolute', top: '100%', right: 0, zIndex: 10, marginTop: '4px', padding: '0.6em 0.8em',
+          maxWidth: 'min(72vw, 640px)', maxHeight: '60vh', overflow: 'auto', textAlign: 'left',
+          background: 'var(--dsw-alias-bg-elevated, #1f2328)', border: '1px solid var(--dsw-alias-separator, #30363d)',
+          borderRadius: '6px', boxShadow: '0 4px 12px rgba(0, 0, 0, 0.25)', fontSize: '12px', lineHeight: 1.5 },
+      },
+      createElement('span', { style: { display: 'block', marginBottom: '0.4em', opacity: 0.8 } },
+        profile?.available === true
+          ? `${profile.individualId} · Revision ${profile.revision ?? '—'} · ${profile.capturedAt ?? ''}`
+          : '暂无 profile 快照：发送一条消息后再打开'),
+      profile?.available === true
+        ? createElement('pre', { style: { margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', font: 'inherit' } }, profile.text)
+        : null) : null)
     }
 
     return {
