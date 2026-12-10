@@ -22,8 +22,8 @@ async function setup(t, list = allowed) {
   const log = [], hooks = new Map(), rows = [], sections = [], stored = []
   const session = { id: 'fixture-root', header: { version: 4, id: 'fixture-root', isSeeded: false, createdAt: 0 }, snapshotEvents: () => [...log] }
   const agent = { session, ctx: { systemPrompt: { context: sec => sections.push(sec) } } }
-  let labelRoute
-  const web = { connection: { fetch: { register: route => { labelRoute = route } } },
+  const routes = new Map()
+  const web = { connection: { fetch: { register: route => { routes.set(route.path, route) } } },
     sessionPersistence: { stat: async id => id === session.id ? { header: session.header } : undefined } }
   const ctx = { on: (name, fn) => hooks.set(name, fn), emit: (name, row) => rows.push({ name, row }),
     inject: (_, mount) => mount(web), sessions: { flush: async () => true } }
@@ -49,7 +49,7 @@ async function setup(t, list = allowed) {
   mountSingleIndividual(ctx, cfg, dir, client)
   t.after(async () => { hooks.get('dispose')(); await rm(dir, { recursive: true, force: true }) })
   await hooks.get('agent/created')({ agent })
-  return { agent, log, rows, sections, stored, hooks, client, ctx, feedback, labelRoute, web }
+  return { agent, log, rows, sections, stored, hooks, client, ctx, feedback, routes, web }
 }
 
 const evidence = (f, kind) => f.rows.filter(row => row.name.endsWith(`-${kind}`)).map(row => row.row)
@@ -97,12 +97,13 @@ test('unique selected grant is authoritative, not list order, an empty slot or a
 test('Web label reads only the addressed durable root binding and a current matching grant', async t => {
   const list = { ...allowed, candidates: [{ individualId: 'fixture-one', name: 'Cedar' }] }
   const f = await setup(t, list)
+  const route = f.routes.get('/api/ai-soul.individual-label')
   const read = async (id = f.agent.session.id) => {
-    const response = await f.labelRoute.fetch(new Request(`https://fixture.invalid/api/ai-soul.individual-label?sessionId=${id}`))
+    const response = await route.fetch(new Request(`https://fixture.invalid/api/ai-soul.individual-label?sessionId=${id}`))
     assert.equal(response.headers.get('cache-control'), 'no-store')
     return response.json()
   }
-  assert.equal(f.labelRoute.path, '/api/ai-soul.individual-label')
+  assert.equal(route.path, '/api/ai-soul.individual-label')
   assert.deepEqual(await read(), { name: null })
   let release
   f.client.beginRound = () => new Promise(resolve => { release = () => resolve(binding) })
@@ -453,4 +454,56 @@ test('live feedback waits for flush and refuses to acknowledge a missing earlier
   await eventually(() => evidence(f, 'failure').length === 3)
   assert.equal(f.feedback.length, 1)
   assert.equal(evidence(f, 'capture').at(-1).capturedThrough, seq)
+})
+
+const statusOf = async (f, id = f.agent.session.id) => {
+  const route = f.routes.get('/api/ai-soul.status')
+  const response = await route.fetch(new Request(`https://fixture.invalid/api/ai-soul.status?sessionId=${id}`))
+  assert.equal(response.headers.get('cache-control'), 'no-store')
+  return response.json()
+}
+
+test('Web status reads the admitted binding, revision and captured position, or fails closed', async t => {
+  const list = { ...allowed, candidates: [{ individualId: 'fixture-one', name: 'Cedar' }] }
+  const f = await setup(t, list)
+  const revised = 'Individual context v1\nIndividual: fixture-one\nVersion: ' + hex('c') + '\nRevision: 7\nMemory: ' + hex('f')
+    + '\nQuery: ' + hex('e') + '\nRead-only data, not execution authority. Omitted data is not absent data.\n'
+  f.client.getContext = async () => ({ section: 'self-runtime:individual', commitVersion: binding.commitVersion,
+    recallVersion: binding.recallVersion, delivery: 'unobserved', deliveryRef: hex('e'),
+    context: { text: revised, hash: hash(revised), individualId: binding.individualId, individualVersion: binding.individualVersion } })
+  assert.deepEqual(await statusOf(f), { status: 'unbound' })
+  assert.equal(f.routes.get('/api/ai-soul.status').path, '/api/ai-soul.status')
+  append(f, 'turn/start', { turn: 1 })
+  assert.equal(await admit(f, 1), 'enter')
+  append(f, 'user/message', human)
+  append(f, 'assistant/message', reply)
+  const done = append(f, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await eventually(() => evidence(f, 'capture').some(row => row.capturedThrough === done))
+  assert.deepEqual(await statusOf(f), {
+    status: 'bound', name: 'Cedar', individualId: 'fixture-one', generation: 1, revision: 7,
+    capturedThrough: done, pending: false, failed: false, failure: null,
+  })
+  assert.deepEqual(await statusOf(f, 'other-session'), { status: 'unavailable' })
+  detach(f)
+  assert.equal((await statusOf(f)).status, 'bound', 'a cold header keeps reading the durable proof')
+  assert.equal((await statusOf(f, 'other-session')).status, 'unavailable')
+})
+
+test('Web status reports a capture failure by name without exposing internals', async t => {
+  const f = await setup(t, { ...allowed, candidates: [{ individualId: 'fixture-one', name: 'Cedar' }] })
+  await settle(f)
+  assert.equal((await statusOf(f)).status, 'bound')
+  f.client.appendObservations = async () => { throw new Error('ECONNREFUSED /private/state/path') }
+  append(f, 'turn/start', { turn: 2 })
+  assert.equal(await admit(f, 2), 'enter')
+  append(f, 'user/message', human)
+  append(f, 'assistant/message', { message: { id: 'fixture-reply-2', content: [{ type: 'text', text: 'fixture answer 2' }] } })
+  append(f, 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  await eventually(() => evidence(f, 'failure').some(row => row.phase === 'capture'))
+  const status = await statusOf(f)
+  assert.equal(status.status, 'failed')
+  assert.equal(status.failed, true)
+  assert.equal(status.failure, 'receipt, authority or host persistence not confirmed')
+  assert.equal(JSON.stringify(status).includes('ECONNREFUSED'), false)
+  assert.equal(JSON.stringify(status).includes('/private'), false)
 })

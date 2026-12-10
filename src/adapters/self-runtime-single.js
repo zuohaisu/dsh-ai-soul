@@ -12,6 +12,12 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 const topic = 'ai-soul/self-runtime-'
 const feedbackEvent = e => e.type === 'feedback/message-put' || e.type === 'feedback/message-delete'
 const id = value => typeof value === 'string' && value.trim() !== ''
+// The compiled context prefix is the only place the individual revision is carried;
+// the header reports the admitted text's value rather than re-deriving it.
+const revisionOf = text => {
+  const match = /^Revision: (\d+)$/m.exec(typeof text === 'string' ? text : '')
+  return match ? Number(match[1]) : null
+}
 
 // A stock DSH pre-step rejection records inbox bookkeeping and a blocked end,
 // not an admitted message or a provider step. Only that shape is safe to skip.
@@ -90,6 +96,8 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
   const skippable = error => error instanceof CaptureRefusal && error.skipTurn
   const fail = (session, phase, error = null, extra = {}) => {
     const detail = reason(error)
+    const live = active.get(session.id)
+    if (live) live.failure = detail
     emit('failure', { sessionId: session.id, status: 'failed', phase, reason: detail, ...extra })
     console.error(`[dsh-ai-soul] single-individual ${phase} failed: ${detail}; no unverified receipt or authority inferred`)
   }
@@ -109,6 +117,31 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
       && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(candidate.name) ? candidate.name.trim() : null
   }
 
+  // Read-only projection over the binding proof the label already relies on. Every
+  // field comes from this session's own durable proof or its live adapter state.
+  async function readStatus(sessionId, web, signal) {
+    const live = active.get(sessionId)
+    const header = live?.session.header ?? (await web.sessionPersistence.stat(sessionId, { signal }))?.header
+    const session = { id: sessionId, header }
+    if (!isDshRoot(session)) return { status: 'unavailable' }
+    const proof = await readBinding(labelPath(session))
+    if (!person(proof?.individualId) || !same(proof.identity, identity(session))) return { status: 'unbound' }
+    const failed = live?.failed === true
+    const name = failed ? null : await readLabel(sessionId, web, signal)
+    const status = failed ? 'failed' : live?.labelBlocked ? 'pending' : name === null ? 'stale' : 'bound'
+    return {
+      status,
+      name,
+      individualId: proof.individualId,
+      generation: proof.generation,
+      revision: Number.isSafeInteger(live?.revision) ? live.revision : null,
+      capturedThrough: Number.isSafeInteger(live?.through) && live.through >= 0 ? live.through : null,
+      pending: live?.pending === true,
+      failed,
+      failure: typeof live?.failure === 'string' ? live.failure : null,
+    }
+  }
+
   // DSH Connection admits only the authenticated owner to exact fetch routes.
   // Opening a cold header must never resume its agent or create a Runtime binding.
   ctx.inject?.(['connection', 'sessionPersistence'], web => {
@@ -124,6 +157,20 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
           } catch { /* Unavailable authorization or storage has no displayable name. */ }
         }
         return Response.json({ name }, { headers: { 'Cache-Control': 'no-store' } })
+      },
+    })
+    web.connection.fetch.register({
+      path: '/api/ai-soul.status', methods: ['GET'], requestBody: 'buffered',
+      fetch: async request => {
+        const params = new URL(request.url).searchParams
+        const sessionId = params.get('sessionId')
+        let status = { status: 'unavailable' }
+        if (!disposing && params.size === 1 && typeof sessionId === 'string' && /^[\w-]{1,128}$/.test(sessionId)) {
+          try {
+            status = await readStatus(sessionId, web, request.signal)
+          } catch { /* A failed or timed-out read reports no status rather than a guess. */ }
+        }
+        return Response.json(status, { headers: { 'Cache-Control': 'no-store' } })
       },
     })
   })
@@ -255,7 +302,7 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
   ctx.on('agent/created', ({ agent }) => {
     const { session } = agent
     if (disposing || !isDshRoot(session)) return
-    const state = { session, turn: null, through: -1, feedbackThrough: -1, pending: false, failed: false, work: null }
+    const state = { session, turn: null, through: -1, feedbackThrough: -1, pending: false, failed: false, failure: null, revision: null, work: null }
     if (active.has(session.id)) throw new Error('duplicate DSH root session')
     active.set(session.id, state)
     agent.ctx.systemPrompt.context({ name: section, required: true, interpolate: false, order: -10,
@@ -301,6 +348,7 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
       } catch (error) { fail(session, 'label', error) }
       signal?.throwIfAborted()
       state.turn = { number: turn, start: start.seq, generated }
+      state.revision = revisionOf(generated.text)
       emit('generated', { sessionId: session.id, individualId, turn, individualVersion: route.binding.individualVersion,
         commitVersion: route.binding.commitVersion, ...recall })
     } catch (error) { state.labelBlocked = true; fail(state.session, 'admission', error); return { kind: 'reject' } }
