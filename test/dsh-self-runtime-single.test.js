@@ -25,8 +25,12 @@ async function setup(t, list = allowed) {
   let labelRoute
   const web = { connection: { fetch: { register: route => { labelRoute = route } } },
     sessionPersistence: { stat: async id => id === session.id ? { header: session.header } : undefined } }
+  const commands = new Map()
+  const commandsService = { register: definition => commands.set(definition.name, definition) }
   const ctx = { on: (name, fn) => hooks.set(name, fn), emit: (name, row) => rows.push({ name, row }),
-    inject: (_, mount) => mount(web), sessions: { flush: async () => true } }
+    inject: (services, mount) => mount(services.includes('commands')
+      ? { get: key => key === 'commands' ? commandsService : undefined } : web),
+    sessions: { flush: async () => true } }
   const feedback = [], persisted = new Map()
   const record = observation => {
     const receiptRef = ref(observation.event)
@@ -49,7 +53,7 @@ async function setup(t, list = allowed) {
   mountSingleIndividual(ctx, cfg, dir, client)
   t.after(async () => { hooks.get('dispose')(); await rm(dir, { recursive: true, force: true }) })
   await hooks.get('agent/created')({ agent })
-  return { agent, log, rows, sections, stored, hooks, client, ctx, feedback, labelRoute, web }
+  return { agent, log, rows, sections, stored, hooks, client, ctx, feedback, labelRoute, web, commands }
 }
 
 const evidence = (f, kind) => f.rows.filter(row => row.name.endsWith(`-${kind}`)).map(row => row.row)
@@ -453,4 +457,42 @@ test('live feedback waits for flush and refuses to acknowledge a missing earlier
   await eventually(() => evidence(f, 'failure').length === 3)
   assert.equal(f.feedback.length, 1)
   assert.equal(evidence(f, 'capture').at(-1).capturedThrough, seq)
+})
+
+const labelOf = async (f, id = f.agent.session.id) => {
+  const response = await f.labelRoute.fetch(new Request(`https://fixture.invalid/api/ai-soul.individual-label?sessionId=${id}`))
+  return (await response.json()).name
+}
+
+test('the rename command forwards the owner name and leaves the label to the Runtime', async t => {
+  const list = { ...allowed, candidates: [{ individualId: 'fixture-one', name: null }] }
+  const f = await setup(t, list)
+  await settle(f)
+  assert.equal(await labelOf(f), 'Unnamed individual')
+  const command = f.commands.get('ai-soul-rename')
+  assert.equal(command.name, 'ai-soul-rename')
+  assert.equal(command.recordInput, false)
+  assert.equal((await command.handler({ rawInput: '   ' })).kind, 'error')
+  const calls = []
+  f.client.renameIndividual = async (individualId, name) => {
+    calls.push([individualId, name])
+    list.candidates[0].name = name
+    return { individualId, name }
+  }
+  const renamed = await command.handler({ rawInput: '  Juniper  Meridian ' })
+  assert.equal(renamed.kind, 'success')
+  assert.match(renamed.text, /Juniper {1,2}Meridian/)
+  assert.deepEqual(calls, [['fixture-one', 'Juniper  Meridian']])
+  assert.equal(await labelOf(f), 'Juniper  Meridian')
+  const refused = Object.assign(new Error('grant missing rename capability'), { code: 'FORBIDDEN' })
+  f.client.renameIndividual = async () => { throw refused }
+  const denied = await command.handler({ rawInput: 'Later' })
+  assert.equal(denied.kind, 'error')
+  assert.match(denied.text, /renameIndividual capability/)
+  assert.equal(JSON.stringify(denied).includes('grant missing'), false)
+  f.client.renameIndividual = async () => { throw Object.assign(new Error('secret /path'), { code: 'STORAGE' }) }
+  const failed = await command.handler({ rawInput: 'Later' })
+  assert.equal(failed.kind, 'error')
+  assert.equal(JSON.stringify(failed).includes('secret'), false)
+  assert.equal(await labelOf(f), 'Juniper  Meridian')
 })
