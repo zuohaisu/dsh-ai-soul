@@ -12,7 +12,7 @@ dsh plugin --profile sdk-minimal add --offline "$PLUGIN_TGZ" "$SDK_TGZ"
 
 Configure the `ai-soul` plugin with the `selfRuntime` section, using `synthetic-single` for the pre-authorized single-individual profile. Provision the scoped credential through `DSH_SOUL_SELF_RUNTIME_TOKEN`. Use distinct absolute paths for the private DSH host metadata and canonical Runtime directory.
 
-Launch the intended DSH surface with this profile and verify session binding and receipts using the [DSH procedure](self-runtime-dsh.md). In DSH Web, check the name in the current root conversation header after an authorized turn.
+Launch the intended DSH surface with this profile and verify session binding and receipts using the [DSH procedure](self-runtime-dsh.md). In DSH Web, check the name in the current root conversation header after an authorized turn. When the Runtime grant carries the `renameIndividual` capability, the owner can set that name with `/ai-soul-rename <name>`; the command writes only through the Runtime's governed rename commit.
 
 ## Legacy configuration
 

@@ -94,7 +94,13 @@ test('npm artifact contains only release-safe package inputs and installs cleanl
         const sub = {
           on: event => events.add(event),
           commands: { register: command => commands.push(command.name) },
-          inject: services => assert.deepEqual(services, ['connection', 'sessionPersistence']),
+          inject: (services, mount) => {
+            if (services.includes('commands')) {
+              assert.deepEqual(services, ['commands'])
+              return mount({ commands: { register: command => commands.push(command.name) } })
+            }
+            assert.deepEqual(services, ['connection', 'sessionPersistence'])
+          },
         }
         const ctx = {
           ...sub, systemPrompt: { context() {} }, emit() {},
@@ -107,7 +113,7 @@ test('npm artifact contains only release-safe package inputs and installs cleanl
         assert.equal(events.has('agent/created'), true)
         assert.equal(events.has('session/event'), true)
         assert.equal(events.has('agent/pre-step'), selfRuntime.mode === 'synthetic-single')
-        assert.deepEqual(commands, selfRuntime.mode === 'synthetic' ? ['self-runtime-status'] : [])
+        assert.deepEqual(commands, selfRuntime.mode === 'synthetic' ? ['self-runtime-status'] : ['ai-soul-rename'])
       }
     `
     execFileSync(process.execPath, ['--input-type=module', '--eval', importScript], {

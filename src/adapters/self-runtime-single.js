@@ -3,6 +3,7 @@ import { setImmediate as yieldToHost } from 'node:timers/promises'
 import { CaptureRefusal, hash, isDshRoot } from './self-runtime-events.js'
 import { readBinding, recordBinding } from './self-runtime.js'
 import { appendClosedRoundFeedback, prepareIndividualRound, settleIndividualRound } from './self-runtime-round.js'
+import { registerRenameCommand } from './rename-command.js'
 
 const section = 'self-runtime:individual'
 const budget = { encoding: 'rules', maxChars: 10_000, maxEntries: 20 }
@@ -127,6 +128,14 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
       },
     })
   })
+
+  // Renaming is an owner act owned by the Runtime; the adapter only forwards the
+  // name and the grant's dedicated capability decides whether it is allowed.
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['commands'], services => registerRenameCommand(services, {
+      rename: async name => client.renameIndividual((await authorizedCandidate(client)).individualId, name),
+    }))
+  }
 
   function track(operation) {
     work.add(operation)
