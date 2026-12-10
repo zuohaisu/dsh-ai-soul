@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto'
+import { open, readFile, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setImmediate as yieldToHost } from 'node:timers/promises'
 import { CaptureRefusal, hash, isDshRoot } from './self-runtime-events.js'
@@ -13,6 +15,10 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 const topic = 'ai-soul/self-runtime-'
 const feedbackEvent = e => e.type === 'feedback/message-put' || e.type === 'feedback/message-delete'
 const id = value => typeof value === 'string' && value.trim() !== ''
+const revisionOf = text => {
+  const match = /^Revision: (\d+)$/m.exec(typeof text === 'string' ? text : '')
+  return match ? Number(match[1]) : null
+}
 
 // A stock DSH pre-step rejection records inbox bookkeeping and a blocked end,
 // not an admitted message or a provider step. Only that shape is safe to skip.
@@ -85,6 +91,29 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
   const path = (session, kind, key = null) => join(dir, `${digest(['synthetic-single', kind, cfg.namespace, session.id, key])}.json`)
   // A replacement credential or Runtime needs its own successful round.
   const labelPath = session => path(session, 'web-label', digest([cfg.runtimeDir, cfg.token]))
+  // The panel shows the exact block the model received; this is a private
+  // read-only cache, never a second source of identity or authority.
+  const profilePath = individualId => join(dir, `soul-profile-${digest(['synthetic-single', 'profile', cfg.namespace, individualId])}.json`)
+  async function writeProfile(individualId, text) {
+    const target = profilePath(individualId), temp = join(dir, `.soul-profile-${randomUUID()}.tmp`)
+    const file = await open(temp, 'wx', 0o600)
+    try {
+      await file.writeFile(JSON.stringify({ individualId, capturedAt: new Date().toISOString(), text }))
+      await file.sync()
+    } finally { await file.close() }
+    try { await rename(temp, target) } catch (error) { await rm(temp, { force: true }); throw error }
+    const parent = await open(dir, 'r')
+    try { await parent.sync() } finally { await parent.close() }
+  }
+  async function readProfile(individualId) {
+    try {
+      const parsed = JSON.parse(await readFile(profilePath(individualId), 'utf8'))
+      return parsed && typeof parsed.text === 'string' && parsed.individualId === individualId ? parsed : null
+    } catch (error) {
+      if (error.code === 'ENOENT') return null
+      throw error
+    }
+  }
   // Only this adapter's own refusals carry a surfaceable message. A foreign SDK or
   // storage error may embed a credential, handle or host path, so it stays generic.
   const reason = error => error instanceof CaptureRefusal ? error.message : 'receipt, authority or host persistence not confirmed'
@@ -161,6 +190,26 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
           if (error?.code === 'INVALID_REQUEST') return refuse(400, 'The name must be 1-100 visible characters.')
           return refuse(409, 'Rename failed; the name is unchanged.')
         }
+      },
+    })
+    web.connection.fetch.register({
+      path: '/api/ai-soul.profile', methods: ['GET'], requestBody: 'buffered',
+      fetch: async request => {
+        const headers = { 'Cache-Control': 'no-store' }
+        const params = new URL(request.url).searchParams
+        const sessionId = params.get('sessionId')
+        if (disposing || params.size !== 1 || typeof sessionId !== 'string' || !/^[\w-]{1,128}$/.test(sessionId)) {
+          return Response.json({ available: false }, { status: 400, headers })
+        }
+        let target
+        try { target = await authorized(sessionId, web, request.signal) } catch { return Response.json({ available: false }, { status: 403, headers }) }
+        if (!target) return Response.json({ available: false }, { status: 403, headers })
+        let snapshot
+        try { snapshot = await readProfile(target.candidate.individualId) } catch { return Response.json({ available: false }, { status: 409, headers }) }
+        if (!snapshot) return Response.json({ available: false }, { headers })
+        return Response.json({ available: true, individualId: snapshot.individualId,
+          capturedAt: typeof snapshot.capturedAt === 'string' ? snapshot.capturedAt : null,
+          revision: revisionOf(snapshot.text), text: snapshot.text }, { headers })
       },
     })
   })
@@ -345,6 +394,7 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
         state.labelBlocked = false
       } catch (error) { fail(session, 'label', error) }
       signal?.throwIfAborted()
+      try { await writeProfile(individualId, generated.text) } catch { /* display cache only; admission does not depend on it */ }
       state.turn = { number: turn, start: start.seq, generated }
       emit('generated', { sessionId: session.id, individualId, turn, individualVersion: route.binding.individualVersion,
         commitVersion: route.binding.commitVersion, ...recall })

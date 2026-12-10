@@ -53,7 +53,7 @@ async function setup(t, list = allowed) {
   mountSingleIndividual(ctx, cfg, dir, client)
   t.after(async () => { hooks.get('dispose')(); await rm(dir, { recursive: true, force: true }) })
   await hooks.get('agent/created')({ agent })
-  return { agent, log, rows, sections, stored, hooks, client, ctx, feedback, routes, web, commands }
+  return { agent, log, rows, sections, stored, hooks, client, ctx, feedback, routes, web, commands, dir }
 }
 
 const evidence = (f, kind) => f.rows.filter(row => row.name.endsWith(`-${kind}`)).map(row => row.row)
@@ -525,4 +525,26 @@ test('the Web rename route forwards an authorized name and refuses everything el
   const failed = await call({ sessionId: f.agent.session.id, name: 'Later' })
   assert.equal(failed.status, 409)
   assert.equal(JSON.stringify(await failed.json()).includes('secret'), false)
+})
+
+test('the Soul Profile route serves the admitted snapshot read-only', async t => {
+  const list = { ...allowed, candidates: [{ individualId: 'fixture-one', name: 'Cedar' }] }
+  const f = await setup(t, list)
+  await settle(f)
+  const route = f.routes.get('/api/ai-soul.profile')
+  assert.equal(route.path, '/api/ai-soul.profile')
+  const read = id => route.fetch(new Request(`https://fixture.invalid/api/ai-soul.profile?sessionId=${id}`))
+  const ok = await read(f.agent.session.id)
+  assert.equal(ok.status, 200)
+  const body = await ok.json()
+  assert.equal(body.available, true)
+  assert.equal(body.individualId, 'fixture-one')
+  assert.equal(body.revision, null)
+  assert.match(body.text, /fixture authorized context/)
+  assert.equal(typeof body.capturedAt, 'string')
+  assert.equal((await read('other-session')).status, 403)
+  assert.equal((await read('')).status, 400)
+  const file = join(f.dir, `soul-profile-${hash(JSON.stringify(['synthetic-single', 'profile', 'dsh-single', 'fixture-one']))}.json`)
+  await rm(file, { force: true })
+  assert.deepEqual(await (await read(f.agent.session.id)).json(), { available: false })
 })
