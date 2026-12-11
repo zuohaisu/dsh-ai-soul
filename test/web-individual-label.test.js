@@ -3,12 +3,11 @@ import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 
-// A stateful stand-in for React's hooks: a re-render reads whatever the last
-// setter stored, exactly like the shipped client entry relies on.
 async function mount() {
-  const requests = []
-  let component, cleanup, resolveRead, retry
+  const requests = [], alerts = [], prompts = []
+  let component, cleanup, resolveRead, retry, post = null, promptAnswer = null, profileResponse = null
   const states = []
+  let sessionId = 'session'
   let cursor = 0
   let captured = []
   const react = {
@@ -16,119 +15,208 @@ async function mount() {
     useState(initial) {
       const index = cursor++
       if (!(index in states)) states[index] = initial
-      return [states[index], value => { states[index] = value }]
+      return [states[index], value => { states[index] = typeof value === 'function' ? value(states[index]) : value }]
+    },
+    useRef(initial) {
+      const index = cursor++
+      if (!(index in states)) states[index] = { current: initial }
+      return states[index]
     },
     useEffect(fn) { captured.push(fn) },
   }
-  const factoryHost = { load({ id, factory }) {
-    assert.equal(id, 'dsh-ai-soul')
-    const plugin = factory(key => { assert.equal(key, 'react'); return react })
-    plugin.apply({ slots: { inject: (_, start) => start(), register: (entry, entryComponent) => {
-      assert.equal(entry.name, 'conversation.session.header.utilities')
-      component = entryComponent
-    } } })
-  } }
+  const window = {
+    __ModuleLoader__: { load({ id, factory }) {
+      assert.equal(id, 'dsh-ai-soul')
+      const plugin = factory(key => { assert.equal(key, 'react'); return react })
+      plugin.apply({ slots: { inject: (_, start) => start(), register: (entry, registered) => {
+        assert.equal(entry.name, 'conversation.session.header.utilities')
+        component = registered
+      } } })
+    } },
+    prompt: (message, value) => { prompts.push([message, value]); return promptAnswer },
+    alert: message => { alerts.push(message) },
+  }
   runInNewContext(await readFile(new URL('../src/client/individual-label.js', import.meta.url), 'utf8'), {
-    window: { __ModuleLoader__: factoryHost }, URLSearchParams, AbortController, AbortSignal,
-    setTimeout: fn => { retry = fn }, clearTimeout: () => {},
+    window, URLSearchParams, AbortController, AbortSignal,
+    setTimeout: fn => { retry = () => { retry = undefined; void fn() } }, clearTimeout: () => { retry = undefined },
     fetch: (url, options) => {
-      requests.push({ url, options })
+      const call = { url: String(url), options }
+      requests.push(call)
+      if (call.url.startsWith('api/ai-soul.rename')) return Promise.resolve(post)
+      if (call.url.startsWith('api/ai-soul.profile')) return Promise.resolve(profileResponse)
       return new Promise(resolve => { resolveRead = resolve })
     },
   })
   let status
-  const render = props => {
+  const render = () => {
     cursor = 0
     captured = []
-    return { tree: status(props), effects: captured }
+    return { tree: status({ sessionId }), effects: captured }
   }
-  const open = sessionId => {
+  const open = (id = 'session') => {
+    sessionId = id
+    states.length = 0
     const element = component({ sessionId })
-    assert.ok(element, 'a session id mounts the status element')
+    assert.equal(element.props.key, sessionId)
     status = element.type
-    const first = render({ sessionId })
+    const first = render()
     assert.equal(first.tree, null)
     for (const effect of first.effects) cleanup = effect()
-    return first.tree
   }
-  return { requests, open, render, cleanup: () => cleanup(), retry: () => retry,
-    pending: () => resolveRead, resolve: value => resolveRead(value) }
+  return {
+    requests, alerts, prompts, render, open,
+    cleanup: () => cleanup(), retry: () => retry, pending: () => resolveRead, resolve: value => resolveRead(value),
+    answer: value => { promptAnswer = value }, respond: value => { post = value },
+    profile: value => { profileResponse = value },
+  }
 }
 
 const tick = () => new Promise(resolve => setImmediate(resolve))
+const bound = (name = 'Cedar') => Response.json({
+  status: 'bound', name, individualId: 'isolated-individual', generation: 1, revision: 3,
+  capturedThrough: 17, pending: false, failed: false, failure: null,
+})
+const textOf = node => Array.isArray(node) ? node.map(textOf).join('')
+  : typeof node === 'string' ? node : textOf(node?.props?.children ?? [])
 const find = (node, predicate) => {
-  if (Array.isArray(node)) {
-    for (const child of node) {
-      const hit = find(child, predicate)
-      if (hit) return hit
-    }
-    return null
-  }
   if (!node || typeof node !== 'object') return null
   if (predicate(node)) return node
-  return find(node.props?.children ?? [], predicate)
+  for (const child of node.props?.children ?? []) {
+    const hit = find(child, predicate)
+    if (hit) return hit
+  }
+  return null
 }
-const textOf = node => Array.isArray(node) ? node.map(textOf).join('')
-  : typeof node === 'string' ? node : textOf(node.props?.children ?? [])
 
-test('Web header keys its status to the selected session and ignores a late answer after switching', async () => {
+test('the header label keys to the session, aborts on close and stops on 404', async () => {
   const m = await mount()
-  m.open('first')
-  assert.equal(m.requests[0].url, 'api/ai-soul.status?sessionId=first')
-  const late = m.pending()
+  m.open()
+  assert.equal(m.requests[0].url, 'api/ai-soul.status?sessionId=session')
+  m.resolve(bound())
+  await tick()
+  assert.equal(textOf(find(m.render().tree, node => node.props?.['data-ai-soul-individual'] !== undefined)), 'Cedar')
   m.cleanup()
   assert.equal(m.requests[0].options.signal.aborted, true)
-  m.open('second')
-  late(Response.json({ status: 'bound', name: 'Other session' }))
-  await tick()
-  assert.equal(m.render({ sessionId: 'second' }).tree, null, 'a late answer from a closed session is ignored')
-  m.cleanup()
-})
-
-test('Web header renders the bound individual, revision and captured position', async () => {
-  const m = await mount()
-  m.open('first')
-  m.resolve(Response.json({
-    status: 'bound', name: 'Cedar', individualId: 'isolated-individual', generation: 1, revision: 7,
-    capturedThrough: 42, pending: false, failed: false, failure: null,
-  }))
-  await tick()
-  const tree = m.render({ sessionId: 'first' }).tree
-  assert.equal(tree.props['data-ai-soul-status'], 'bound')
-  const dot = find(tree, node => node.props?.['aria-hidden'] === 'true')
-  assert.equal(dot.props.style.background, '#2ea043')
-  const label = find(tree, node => node.props?.['data-ai-soul-individual'] === 'Cedar')
-  assert.equal(textOf(label), 'Cedar')
-  assert.equal(find(tree, node => node.props?.['data-ai-soul-popover']), null, 'details stay closed until hover')
-  tree.props.onMouseEnter()
-  const hovered = m.render({ sessionId: 'first' }).tree
-  const popover = find(hovered, node => node.props?.['data-ai-soul-popover'] === '')
-  assert.ok(popover)
-  assert.deepEqual(textOf(popover), '个体: isolated-individualRevision: 7已捕获至: #42绑定代数: 1')
-  assert.equal(typeof m.retry(), 'function', 'a bound session keeps polling')
-})
-
-test('Web header names a capture failure and keeps internals out of the popover', async () => {
-  const m = await mount()
-  m.open('first')
-  m.resolve(Response.json({ status: 'failed', name: null, individualId: 'isolated-individual', generation: 1, revision: 0,
-    capturedThrough: 12, pending: false, failed: true, failure: 'receipt, authority or host persistence not confirmed' }))
-  await tick()
-  const tree = m.render({ sessionId: 'first' }).tree
-  assert.equal(tree.props['data-ai-soul-status'], 'failed')
-  const dot = find(tree, node => node.props?.['aria-hidden'] === 'true')
-  assert.equal(dot.props.style.background, '#f85149')
-  tree.props.onMouseEnter()
-  const popover = find(m.render({ sessionId: 'first' }).tree, node => node.props?.['data-ai-soul-popover'] === '')
-  assert.match(textOf(popover), /最近失败: receipt, authority or host persistence not confirmed/)
-  assert.equal(textOf(popover).includes('/private'), false)
-})
-
-test('Web header clears and stops polling when the route is absent', async () => {
-  const m = await mount()
-  m.open('first')
+  m.open()
+  assert.equal(m.requests.length, 2)
   m.resolve(new Response(null, { status: 404 }))
   await tick()
-  assert.equal(m.render({ sessionId: 'first' }).tree, null)
-  assert.equal(m.retry(), undefined, 'a missing route does not schedule another read')
+  assert.equal(m.requests.length, 2, 'a missing route stops polling')
+  assert.equal(m.retry(), undefined)
+  assert.equal(m.render().tree, null)
+})
+
+test('clicking the header name prompts, posts and shows the Runtime-confirmed name', async () => {
+  const m = await mount()
+  m.open()
+  m.resolve(bound())
+  await tick()
+  const tree = m.render().tree
+  const nameButton = find(tree, node => node.props?.['data-ai-soul-individual'] !== undefined)
+  m.retry()()
+  m.answer('  Juniper  ')
+  m.respond(Response.json({ status: 'renamed', name: 'Juniper' }))
+  await nameButton.props.onClick()
+  assert.deepEqual(m.prompts.at(-1), ['个体名称', 'Cedar'])
+  const post = m.requests.at(-1)
+  assert.equal(post.url, 'api/ai-soul.rename')
+  assert.equal(post.options.method, 'POST')
+  assert.deepEqual(JSON.parse(post.options.body), { sessionId: 'session', name: 'Juniper' })
+  const after = find(m.render().tree, node => node.props?.['data-ai-soul-individual'] !== undefined)
+  assert.equal(textOf(after), 'Juniper')
+  m.resolve(bound())
+  await tick()
+  assert.equal(textOf(find(m.render().tree, node => node.props?.['data-ai-soul-individual'] !== undefined)), 'Juniper')
+})
+
+test('a cancelled prompt sends nothing and a refusal is surfaced without changing the name', async () => {
+  const m = await mount()
+  m.open()
+  m.resolve(bound())
+  await tick()
+  const tree = m.render().tree
+  const nameButton = find(tree, node => node.props?.['data-ai-soul-individual'] !== undefined)
+  m.answer(null)
+  await nameButton.props.onClick()
+  assert.equal(m.requests.length, 1, 'cancel sends no rename request')
+  m.answer('Later')
+  m.respond(Response.json({ status: 'error', message: 'Not authorized.' }, { status: 403 }))
+  await nameButton.props.onClick()
+  assert.deepEqual(m.alerts, ['Not authorized.'])
+  assert.equal(textOf(find(m.render().tree, node => node.props?.['data-ai-soul-individual'] !== undefined)), 'Cedar')
+})
+
+test('the profile control opens a read-only panel with the admitted snapshot', async () => {
+  const m = await mount()
+  m.open()
+  m.resolve(bound())
+  await tick()
+  const tree = m.render().tree
+  const toggle = find(tree, node => node.props?.['data-ai-soul-profile'] !== undefined)
+  m.profile(Response.json({ available: true, individualId: 'isolated-individual', revision: 3,
+    capturedAt: '2026-12-10T07:48:16.726Z', text: 'Individual context v1\nIndividual: isolated-individual\nRevision: 3' }))
+  await toggle.props.onClick()
+  const panel = find(m.render().tree, node => node.props?.['data-ai-soul-profile-panel'] !== undefined)
+  assert.ok(panel)
+  assert.match(textOf(panel), /Revision 3/)
+  assert.match(textOf(panel), /Individual context v1/)
+  assert.equal(m.requests.at(-1).url, 'api/ai-soul.profile?sessionId=session')
+})
+
+test('the status dot shows authorized details and the failure summary', async () => {
+  const m = await mount()
+  m.open()
+  m.resolve(bound())
+  await tick()
+  const dot = () => find(m.render().tree, node => node.props?.role === 'img')
+  assert.equal(dot().props['aria-label'], '已绑定')
+  dot().props.onMouseEnter()
+  const details = () => textOf(find(m.render().tree, node => node.props?.['data-ai-soul-popover'] === ''))
+  assert.match(details(), /个体: isolated-individualRevision: 3已捕获至: #17/)
+  m.retry()()
+  m.resolve(Response.json({ status: 'failed', name: null, individualId: 'isolated-individual', revision: 3,
+    capturedThrough: 17, failure: 'receipt, authority or host persistence not confirmed' }))
+  await tick()
+  assert.equal(dot().props['aria-label'], '捕获失败')
+  dot().props.onFocus()
+  assert.match(details(), /最近失败: receipt, authority or host persistence not confirmed/)
+})
+
+test('losing authorization clears the profile and ignores its late response', async () => {
+  const m = await mount()
+  m.open()
+  m.resolve(bound())
+  await tick()
+  const profileButton = find(m.render().tree, node => node.props?.['data-ai-soul-profile'] === '')
+  let resolveProfile
+  m.profile(new Promise(resolve => { resolveProfile = resolve }))
+  const opening = profileButton.props.onClick()
+  const request = m.requests.at(-1)
+  m.retry()()
+  m.resolve(Response.json({ status: 'unavailable' }))
+  await tick()
+  assert.equal(request.options.signal.aborted, true)
+  assert.equal(m.render().tree, null)
+  resolveProfile(Response.json({ available: true, individualId: 'isolated-individual', text: 'old synthetic snapshot' }))
+  await opening
+  m.retry()()
+  m.resolve(bound())
+  await tick()
+  assert.equal(find(m.render().tree, node => node.props?.['data-ai-soul-profile-panel'] === ''), null)
+})
+
+test('switching conversations ignores a response from the abandoned conversation', async () => {
+  const m = await mount()
+  m.open('first')
+  const abandoned = m.pending()
+  m.cleanup()
+  m.open('second')
+  assert.equal(m.requests.at(-1).url, 'api/ai-soul.status?sessionId=second')
+  abandoned(bound('Older session'))
+  await tick()
+  assert.equal(m.render().tree, null)
+  m.resolve(Response.json({ status: 'unbound' }))
+  await tick()
+  assert.equal(m.render().tree.props['data-ai-soul-status'], 'unbound')
+  assert.equal(find(m.render().tree, node => node.props?.['data-ai-soul-individual'] === ''), null)
 })

@@ -25,8 +25,12 @@ async function setup(t, list = allowed) {
   const routes = new Map()
   const web = { connection: { fetch: { register: route => { routes.set(route.path, route) } } },
     sessionPersistence: { stat: async id => id === session.id ? { header: session.header } : undefined } }
+  const commands = new Map()
+  const commandsService = { register: definition => commands.set(definition.name, definition) }
   const ctx = { on: (name, fn) => hooks.set(name, fn), emit: (name, row) => rows.push({ name, row }),
-    inject: (_, mount) => mount(web), sessions: { flush: async () => true } }
+    inject: (services, mount) => mount(services.includes('commands')
+      ? { get: key => key === 'commands' ? commandsService : undefined } : web),
+    sessions: { flush: async () => true } }
   const feedback = [], persisted = new Map()
   const record = observation => {
     const receiptRef = ref(observation.event)
@@ -49,7 +53,7 @@ async function setup(t, list = allowed) {
   mountSingleIndividual(ctx, cfg, dir, client)
   t.after(async () => { hooks.get('dispose')(); await rm(dir, { recursive: true, force: true }) })
   await hooks.get('agent/created')({ agent })
-  return { agent, log, rows, sections, stored, hooks, client, ctx, feedback, routes, web }
+  return { agent, log, rows, sections, stored, hooks, client, ctx, feedback, routes, web, commands, dir }
 }
 
 const evidence = (f, kind) => f.rows.filter(row => row.name.endsWith(`-${kind}`)).map(row => row.row)
@@ -78,6 +82,67 @@ async function settle(f) {
   const end = append(f, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
   await eventually(() => evidence(f, 'capture').some(row => row.capturedThrough === end))
 }
+
+async function statusOf(f, sessionId = f.agent.session.id) {
+  const route = f.routes.get('/api/ai-soul.status')
+  const response = await route.fetch(new Request(`https://fixture.invalid/api/ai-soul.status?${new URLSearchParams({ sessionId })}`))
+  assert.equal(response.headers.get('cache-control'), 'no-store')
+  return response.json()
+}
+
+test('Web status displays authorized receipt progress and hides data when the binding cannot be confirmed', async t => {
+  const listing = { ...allowed, candidates: [{ individualId: 'fixture-one', name: 'Cedar' }] }
+  const f = await setup(t, listing)
+  const getContext = f.client.getContext
+  f.client.getContext = async () => {
+    const generated = await getContext()
+    const revised = `Individual context v1\nRevision: 7\n${generated.context.text}`
+    return { ...generated, context: { ...generated.context, text: revised, hash: hash(revised) } }
+  }
+  assert.deepEqual(await statusOf(f), { status: 'unbound' })
+  await settle(f)
+  const receipt = evidence(f, 'receipt').at(-1)
+  assert.deepEqual(await statusOf(f), {
+    status: 'bound', name: 'Cedar', individualId: 'fixture-one', generation: 1, revision: 7,
+    capturedThrough: receipt.seq, pending: false, failed: false, failure: null,
+  })
+  assert.deepEqual(await statusOf(f, 'unknown'), { status: 'unavailable' })
+  detach(f)
+  const cold = await statusOf(f)
+  assert.equal(cold.status, 'bound')
+  assert.equal(cold.revision, null)
+  assert.equal(cold.capturedThrough, null)
+  listing.generation++
+  assert.deepEqual(await statusOf(f), { status: 'unavailable' })
+  listing.generation--
+  f.web.sessionPersistence.stat = async () => ({ header: { ...f.agent.session.header, parentSession: 'fixture-parent' } })
+  assert.deepEqual(await statusOf(f), { status: 'unavailable' })
+})
+
+test('Web status displays an authorized capture failure and never advances on an unconfirmed receipt', async t => {
+  const f = await setup(t)
+  await settle(f)
+  const before = (await statusOf(f)).capturedThrough
+  let rejectWrite
+  f.client.appendObservations = () => new Promise((_, reject) => { rejectWrite = reject })
+  append(f, 'turn/start', { turn: 2 })
+  assert.equal(await admit(f, 2), 'enter')
+  append(f, 'user/message', human)
+  append(f, 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  await eventually(() => typeof rejectWrite === 'function')
+  const pending = await statusOf(f)
+  assert.equal(pending.status, 'pending')
+  assert.equal(pending.pending, true)
+  assert.equal(pending.capturedThrough, before)
+  rejectWrite(new Error('fixture storage unavailable'))
+  await eventually(() => evidence(f, 'failure').some(row => row.phase === 'capture'))
+  const failed = await statusOf(f)
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.capturedThrough, before)
+  assert.equal(failed.failure, 'receipt, authority or host persistence not confirmed')
+  f.client.listIndividuals = async () => { throw new Error('fixture authorization unavailable') }
+  assert.deepEqual(await statusOf(f), { status: 'unavailable' })
+})
 
 test('single mode needs no individual ID and refuses an explicitly supplied ID or legacy store', () => {
   const env = { DSH_SOUL_SELF_RUNTIME_TOKEN: token }
@@ -331,10 +396,17 @@ test('a turn the host transcript cannot settle is closed explicitly and never bl
   assert.deepEqual(finishes, [binding.handle], 'the uncaptured round is closed exactly once')
   assert.deepEqual(f.stored, [], 'a skipped turn invents no observation or receipt')
   assert.deepEqual(evidence(f, 'receipt'), [])
+  const failed = await statusOf(f)
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.capturedThrough, null)
   for (const turn of [2, 3]) {
     const next = await multiStepTurn(f, turn)
     assert.equal(next.entered, 'enter', `turn ${turn} was blocked by an earlier uncapturable turn`)
     await eventually(() => evidence(f, 'capture').some(row => row.capturedThrough === next.end))
+    const recovered = await statusOf(f)
+    assert.equal(recovered.status, 'bound')
+    assert.equal(recovered.failure, null)
+    assert.equal(recovered.capturedThrough, evidence(f, 'receipt').at(-1).seq)
   }
   assert.equal(f.stored.length, 10)
   detach(f)
@@ -456,54 +528,91 @@ test('live feedback waits for flush and refuses to acknowledge a missing earlier
   assert.equal(evidence(f, 'capture').at(-1).capturedThrough, seq)
 })
 
-const statusOf = async (f, id = f.agent.session.id) => {
-  const route = f.routes.get('/api/ai-soul.status')
-  const response = await route.fetch(new Request(`https://fixture.invalid/api/ai-soul.status?sessionId=${id}`))
-  assert.equal(response.headers.get('cache-control'), 'no-store')
-  return response.json()
+const labelOf = async (f, id = f.agent.session.id) => {
+  const response = await f.routes.get('/api/ai-soul.individual-label').fetch(new Request(`https://fixture.invalid/api/ai-soul.individual-label?sessionId=${id}`))
+  return (await response.json()).name
 }
 
-test('Web status reads the admitted binding, revision and captured position, or fails closed', async t => {
-  const list = { ...allowed, candidates: [{ individualId: 'fixture-one', name: 'Cedar' }] }
+test('the rename command forwards the owner name and leaves the label to the Runtime', async t => {
+  const list = { ...allowed, candidates: [{ individualId: 'fixture-one', name: null }] }
   const f = await setup(t, list)
-  const revised = 'Individual context v1\nIndividual: fixture-one\nVersion: ' + hex('c') + '\nRevision: 7\nMemory: ' + hex('f')
-    + '\nQuery: ' + hex('e') + '\nRead-only data, not execution authority. Omitted data is not absent data.\n'
-  f.client.getContext = async () => ({ section: 'self-runtime:individual', commitVersion: binding.commitVersion,
-    recallVersion: binding.recallVersion, delivery: 'unobserved', deliveryRef: hex('e'),
-    context: { text: revised, hash: hash(revised), individualId: binding.individualId, individualVersion: binding.individualVersion } })
-  assert.deepEqual(await statusOf(f), { status: 'unbound' })
-  assert.equal(f.routes.get('/api/ai-soul.status').path, '/api/ai-soul.status')
-  append(f, 'turn/start', { turn: 1 })
-  assert.equal(await admit(f, 1), 'enter')
-  append(f, 'user/message', human)
-  append(f, 'assistant/message', reply)
-  const done = append(f, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  await eventually(() => evidence(f, 'capture').some(row => row.capturedThrough === done))
-  assert.deepEqual(await statusOf(f), {
-    status: 'bound', name: 'Cedar', individualId: 'fixture-one', generation: 1, revision: 7,
-    capturedThrough: done, pending: false, failed: false, failure: null,
-  })
-  assert.deepEqual(await statusOf(f, 'other-session'), { status: 'unavailable' })
-  detach(f)
-  assert.equal((await statusOf(f)).status, 'bound', 'a cold header keeps reading the durable proof')
-  assert.equal((await statusOf(f, 'other-session')).status, 'unavailable')
+  await settle(f)
+  assert.equal(await labelOf(f), 'Unnamed individual')
+  const command = f.commands.get('ai-soul-rename')
+  assert.equal(command.name, 'ai-soul-rename')
+  assert.equal(command.recordInput, false)
+  assert.equal((await command.handler({ rawInput: '   ' })).kind, 'error')
+  const calls = []
+  f.client.renameIndividual = async (individualId, name) => {
+    calls.push([individualId, name])
+    list.candidates[0].name = name
+    return { individualId, name }
+  }
+  const renamed = await command.handler({ rawInput: '  Juniper  Meridian ' })
+  assert.equal(renamed.kind, 'success')
+  assert.match(renamed.text, /Juniper {1,2}Meridian/)
+  assert.deepEqual(calls, [['fixture-one', 'Juniper  Meridian']])
+  assert.equal(await labelOf(f), 'Juniper  Meridian')
+  const refused = Object.assign(new Error('grant missing rename capability'), { code: 'FORBIDDEN' })
+  f.client.renameIndividual = async () => { throw refused }
+  const denied = await command.handler({ rawInput: 'Later' })
+  assert.equal(denied.kind, 'error')
+  assert.match(denied.text, /renameIndividual capability/)
+  assert.equal(JSON.stringify(denied).includes('grant missing'), false)
+  f.client.renameIndividual = async () => { throw Object.assign(new Error('secret /path'), { code: 'STORAGE' }) }
+  const failed = await command.handler({ rawInput: 'Later' })
+  assert.equal(failed.kind, 'error')
+  assert.equal(JSON.stringify(failed).includes('secret'), false)
+  assert.equal(await labelOf(f), 'Juniper  Meridian')
 })
 
-test('Web status reports a capture failure by name without exposing internals', async t => {
-  const f = await setup(t, { ...allowed, candidates: [{ individualId: 'fixture-one', name: 'Cedar' }] })
+test('the Web rename route forwards an authorized name and refuses everything else', async t => {
+  const list = { ...allowed, candidates: [{ individualId: 'fixture-one', name: 'Cedar' }] }
+  const f = await setup(t, list)
   await settle(f)
-  assert.equal((await statusOf(f)).status, 'bound')
-  f.client.appendObservations = async () => { throw new Error('ECONNREFUSED /private/state/path') }
-  append(f, 'turn/start', { turn: 2 })
-  assert.equal(await admit(f, 2), 'enter')
-  append(f, 'user/message', human)
-  append(f, 'assistant/message', { message: { id: 'fixture-reply-2', content: [{ type: 'text', text: 'fixture answer 2' }] } })
-  append(f, 'turn/end', { turn: 2, reason: { kind: 'completed' } })
-  await eventually(() => evidence(f, 'failure').some(row => row.phase === 'capture'))
-  const status = await statusOf(f)
-  assert.equal(status.status, 'failed')
-  assert.equal(status.failed, true)
-  assert.equal(status.failure, 'receipt, authority or host persistence not confirmed')
-  assert.equal(JSON.stringify(status).includes('ECONNREFUSED'), false)
-  assert.equal(JSON.stringify(status).includes('/private'), false)
+  const route = f.routes.get('/api/ai-soul.rename')
+  assert.equal(route.path, '/api/ai-soul.rename')
+  const call = body => route.fetch(new Request('https://fixture.invalid/api/ai-soul.rename', { method: 'POST', body: JSON.stringify(body) }))
+  assert.equal((await call({ sessionId: f.agent.session.id, name: '   ' })).status, 400)
+  assert.equal((await call({ sessionId: f.agent.session.id, name: 'x'.repeat(101) })).status, 400)
+  assert.equal((await call({ sessionId: 'other-session', name: 'Juniper' })).status, 403)
+  assert.equal((await call({ sessionId: f.agent.session.id })).status, 400)
+  const calls = []
+  f.client.renameIndividual = async (individualId, name) => { calls.push([individualId, name]); return { individualId, name } }
+  const renamed = await call({ sessionId: f.agent.session.id, name: ' Juniper ' })
+  assert.equal(renamed.status, 200)
+  assert.deepEqual(await renamed.json(), { status: 'renamed', name: 'Juniper' })
+  assert.deepEqual(calls, [['fixture-one', 'Juniper']])
+  assert.deepEqual(await (await f.routes.get('/api/ai-soul.individual-label').fetch(
+    new Request(`https://fixture.invalid/api/ai-soul.individual-label?sessionId=${f.agent.session.id}`))).json(), { name: 'Cedar' })
+  f.client.renameIndividual = async () => { throw Object.assign(new Error('grant missing rename capability'), { code: 'FORBIDDEN' }) }
+  const denied = await call({ sessionId: f.agent.session.id, name: 'Later' })
+  assert.equal(denied.status, 403)
+  assert.equal(JSON.stringify(await denied.json()).includes('grant missing'), false)
+  f.client.renameIndividual = async () => { throw Object.assign(new Error('secret /path'), { code: 'STORAGE' }) }
+  const failed = await call({ sessionId: f.agent.session.id, name: 'Later' })
+  assert.equal(failed.status, 409)
+  assert.equal(JSON.stringify(await failed.json()).includes('secret'), false)
+})
+
+test('the Soul Profile route serves the admitted snapshot read-only', async t => {
+  const list = { ...allowed, candidates: [{ individualId: 'fixture-one', name: 'Cedar' }] }
+  const f = await setup(t, list)
+  await settle(f)
+  const route = f.routes.get('/api/ai-soul.profile')
+  assert.equal(route.path, '/api/ai-soul.profile')
+  const read = id => route.fetch(new Request(`https://fixture.invalid/api/ai-soul.profile?sessionId=${id}`))
+  const ok = await read(f.agent.session.id)
+  assert.equal(ok.status, 200)
+  const body = await ok.json()
+  assert.equal(body.available, true)
+  assert.equal(body.individualId, 'fixture-one')
+  assert.equal(body.revision, null)
+  assert.match(body.text, /fixture authorized context/)
+  assert.equal(typeof body.capturedAt, 'string')
+  assert.equal((await read('other-session')).status, 403)
+  assert.equal((await read('')).status, 400)
+  const file = join(f.dir, `soul-profile-${hash(JSON.stringify(['synthetic-single', 'profile', 'dsh-single', 'fixture-one']))}.json`)
+  await rm(file, { force: true })
+  assert.deepEqual(await (await read(f.agent.session.id)).json(), { available: false })
 })
