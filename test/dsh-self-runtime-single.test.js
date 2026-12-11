@@ -83,6 +83,67 @@ async function settle(f) {
   await eventually(() => evidence(f, 'capture').some(row => row.capturedThrough === end))
 }
 
+async function statusOf(f, sessionId = f.agent.session.id) {
+  const route = f.routes.get('/api/ai-soul.status')
+  const response = await route.fetch(new Request(`https://fixture.invalid/api/ai-soul.status?${new URLSearchParams({ sessionId })}`))
+  assert.equal(response.headers.get('cache-control'), 'no-store')
+  return response.json()
+}
+
+test('Web status displays authorized receipt progress and hides data when the binding cannot be confirmed', async t => {
+  const listing = { ...allowed, candidates: [{ individualId: 'fixture-one', name: 'Cedar' }] }
+  const f = await setup(t, listing)
+  const getContext = f.client.getContext
+  f.client.getContext = async () => {
+    const generated = await getContext()
+    const revised = `Individual context v1\nRevision: 7\n${generated.context.text}`
+    return { ...generated, context: { ...generated.context, text: revised, hash: hash(revised) } }
+  }
+  assert.deepEqual(await statusOf(f), { status: 'unbound' })
+  await settle(f)
+  const receipt = evidence(f, 'receipt').at(-1)
+  assert.deepEqual(await statusOf(f), {
+    status: 'bound', name: 'Cedar', individualId: 'fixture-one', generation: 1, revision: 7,
+    capturedThrough: receipt.seq, pending: false, failed: false, failure: null,
+  })
+  assert.deepEqual(await statusOf(f, 'unknown'), { status: 'unavailable' })
+  detach(f)
+  const cold = await statusOf(f)
+  assert.equal(cold.status, 'bound')
+  assert.equal(cold.revision, null)
+  assert.equal(cold.capturedThrough, null)
+  listing.generation++
+  assert.deepEqual(await statusOf(f), { status: 'unavailable' })
+  listing.generation--
+  f.web.sessionPersistence.stat = async () => ({ header: { ...f.agent.session.header, parentSession: 'fixture-parent' } })
+  assert.deepEqual(await statusOf(f), { status: 'unavailable' })
+})
+
+test('Web status displays an authorized capture failure and never advances on an unconfirmed receipt', async t => {
+  const f = await setup(t)
+  await settle(f)
+  const before = (await statusOf(f)).capturedThrough
+  let rejectWrite
+  f.client.appendObservations = () => new Promise((_, reject) => { rejectWrite = reject })
+  append(f, 'turn/start', { turn: 2 })
+  assert.equal(await admit(f, 2), 'enter')
+  append(f, 'user/message', human)
+  append(f, 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  await eventually(() => typeof rejectWrite === 'function')
+  const pending = await statusOf(f)
+  assert.equal(pending.status, 'pending')
+  assert.equal(pending.pending, true)
+  assert.equal(pending.capturedThrough, before)
+  rejectWrite(new Error('fixture storage unavailable'))
+  await eventually(() => evidence(f, 'failure').some(row => row.phase === 'capture'))
+  const failed = await statusOf(f)
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.capturedThrough, before)
+  assert.equal(failed.failure, 'receipt, authority or host persistence not confirmed')
+  f.client.listIndividuals = async () => { throw new Error('fixture authorization unavailable') }
+  assert.deepEqual(await statusOf(f), { status: 'unavailable' })
+})
+
 test('single mode needs no individual ID and refuses an explicitly supplied ID or legacy store', () => {
   const env = { DSH_SOUL_SELF_RUNTIME_TOKEN: token }
   assert.equal(validateSelfRuntimeConfig({ selfRuntime: cfg }, env).mode, 'synthetic-single')
@@ -335,10 +396,17 @@ test('a turn the host transcript cannot settle is closed explicitly and never bl
   assert.deepEqual(finishes, [binding.handle], 'the uncaptured round is closed exactly once')
   assert.deepEqual(f.stored, [], 'a skipped turn invents no observation or receipt')
   assert.deepEqual(evidence(f, 'receipt'), [])
+  const failed = await statusOf(f)
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.capturedThrough, null)
   for (const turn of [2, 3]) {
     const next = await multiStepTurn(f, turn)
     assert.equal(next.entered, 'enter', `turn ${turn} was blocked by an earlier uncapturable turn`)
     await eventually(() => evidence(f, 'capture').some(row => row.capturedThrough === next.end))
+    const recovered = await statusOf(f)
+    assert.equal(recovered.status, 'bound')
+    assert.equal(recovered.failure, null)
+    assert.equal(recovered.capturedThrough, evidence(f, 'receipt').at(-1).seq)
   }
   assert.equal(f.stored.length, 10)
   detach(f)

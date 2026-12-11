@@ -124,28 +124,47 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
     console.error(`[dsh-ai-soul] single-individual ${phase} failed: ${detail}; no unverified receipt or authority inferred`)
   }
 
-  // One authorization chain for every naming route: root session, durable proof of
-  // this session's binding, and the grant's current individual/generation.
-  async function authorized(sessionId, web, signal) {
+  // Every display route uses the same root-session proof and current Runtime grant.
+  async function webBinding(sessionId, web, signal, { status = false } = {}) {
     const live = active.get(sessionId)
     const header = live?.session.header ?? (await web.sessionPersistence.stat(sessionId, { signal }))?.header
     const session = { id: sessionId, header }
-    if (!isDshRoot(session) || live?.labelBlocked || live?.failed) return null
+    if (!isDshRoot(session) || (!status && (live?.labelBlocked || live?.failed))) return null
     const proof = await readBinding(labelPath(session))
-    if (!person(proof?.individualId) || !same(proof.identity, identity(session))) return null
+    if (proof !== null && (!person(proof.individualId) || !same(proof.identity, identity(session)))) return null
+    if (proof === null && (!status || await readBinding(path(session, 'session')) !== null)) return null
     const candidate = await authorizedCandidate(client)
-    if (disposing || active.get(sessionId) !== live || live?.labelBlocked || live?.failed
-      || proof.individualId !== candidate.individualId || proof.generation !== candidate.generation) return null
-    return { session, proof, candidate }
+    signal?.throwIfAborted()
+    if (disposing || active.get(sessionId) !== live || (!status && (live?.labelBlocked || live?.failed))) return null
+    if (proof && (proof.individualId !== candidate.individualId || proof.generation !== candidate.generation)) return null
+    return { proof, candidate, live }
   }
 
-  async function readLabel(sessionId, web, signal) {
-    const target = await authorized(sessionId, web, signal)
-    if (!target) return null
-    const { candidate } = target
-    if (candidate.name === null) return 'Unnamed individual'
-    return typeof candidate.name === 'string' && candidate.name.trim() && candidate.name.length <= 100
-      && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(candidate.name) ? candidate.name.trim() : null
+  function individualName({ name }) {
+    if (name === null) return 'Unnamed individual'
+    return typeof name === 'string' && name.trim() && name.length <= 100
+      && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name) ? name.trim() : null
+  }
+
+  async function readStatus(sessionId, web, signal) {
+    const target = await webBinding(sessionId, web, signal, { status: true })
+    if (!target) return { status: 'unavailable' }
+    const { proof, candidate, live } = target
+    if (!proof) return { status: live?.admitting ? 'pending' : 'unbound' }
+    const failure = live?.captureFailure ?? null
+    const pending = Boolean(live?.admitting || live?.work)
+    if (live?.labelBlocked && !pending && !failure) return { status: 'unavailable' }
+    return {
+      status: failure ? 'failed' : pending ? 'pending' : 'bound',
+      name: live?.labelBlocked || live?.failed ? null : individualName(candidate),
+      individualId: proof.individualId,
+      generation: proof.generation,
+      revision: live?.revision ?? null,
+      capturedThrough: live?.capturedThrough ?? null,
+      pending,
+      failed: failure !== null,
+      failure,
+    }
   }
 
   // DSH Connection admits only the authenticated owner to exact fetch routes.
@@ -159,10 +178,23 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
         let name = null
         if (!disposing && params.size === 1 && typeof sessionId === 'string' && /^[\w-]{1,128}$/.test(sessionId)) {
           try {
-            name = await readLabel(sessionId, web, request.signal)
+            const target = await webBinding(sessionId, web, request.signal)
+            if (target) name = individualName(target.candidate)
           } catch { /* Unavailable authorization or storage has no displayable name. */ }
         }
         return Response.json({ name }, { headers: { 'Cache-Control': 'no-store' } })
+      },
+    })
+    web.connection.fetch.register({
+      path: '/api/ai-soul.status', methods: ['GET'], requestBody: 'buffered',
+      fetch: async request => {
+        const params = new URL(request.url).searchParams
+        const sessionId = params.get('sessionId')
+        let result = { status: 'unavailable' }
+        if (!disposing && params.size === 1 && typeof sessionId === 'string' && /^[\w-]{1,128}$/.test(sessionId)) {
+          try { result = await readStatus(sessionId, web, request.signal) } catch { /* Authorization could not be confirmed. */ }
+        }
+        return Response.json(result, { headers: { 'Cache-Control': 'no-store' } })
       },
     })
     // The header button uses the same authorization as the label it replaces.
@@ -179,7 +211,7 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
         if (name === '' || name.length > 100 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)) return refuse(400, 'The name must be 1-100 visible characters.')
         if (disposing) return refuse(403, 'Unavailable.')
         let target
-        try { target = await authorized(sessionId, web, request.signal) } catch { return refuse(403, 'Not authorized.') }
+        try { target = await webBinding(sessionId, web, request.signal) } catch { return refuse(403, 'Not authorized.') }
         if (!target) return refuse(403, 'Not authorized.')
         try {
           const renamed = await client.renameIndividual(target.candidate.individualId, name)
@@ -202,7 +234,7 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
           return Response.json({ available: false }, { status: 400, headers })
         }
         let target
-        try { target = await authorized(sessionId, web, request.signal) } catch { return Response.json({ available: false }, { status: 403, headers }) }
+        try { target = await webBinding(sessionId, web, request.signal) } catch { return Response.json({ available: false }, { status: 403, headers }) }
         if (!target) return Response.json({ available: false }, { status: 403, headers })
         let snapshot
         try { snapshot = await readProfile(target.candidate.individualId) } catch { return Response.json({ available: false }, { status: 409, headers }) }
@@ -266,6 +298,11 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
               try {
                 const rows = await settleIndividualRound(client, prior.route, { session: verified, before: start.seq - 1, through: e.seq, flush, saveReplies, omit: omitted })
                 publish(rows)
+                if (state && rows.length > 0) {
+                  // Only receipt-backed observation positions belong in the Web status.
+                  state.capturedThrough = rows.at(-1).seq
+                  state.captureFailure = null
+                }
                 const admission = snapshot.slice(start.seq, e.seq).find(event => event.type === 'user/message'
                   && event.data?.source?.kind === 'runtime-context' && event.data.source.sections?.some(candidate =>
                     candidate?.name === section && typeof candidate?.text === 'string' && hash(candidate.text) === prior.contextHash))
@@ -281,6 +318,7 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
                 }
                 await recordBinding(dir, path(session, 'uncaptured', start.seq), { identity: head.identity,
                   individualId: head.individualId, turn: e.data.turn, start: start.seq, through: e.seq, reason: error.message })
+                if (state) state.captureFailure = reason(error)
                 fail(session, 'capture-skipped', error, { turn: e.data.turn, start: start.seq, through: e.seq })
                 omitted.push([start.seq, e.seq])
               }
@@ -339,7 +377,11 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
             if (flushed !== true) throw new CaptureRefusal('DSH flush not confirmed')
             await captureFlushedPrefix(state.session, snapshot, state)
             state.failed = false
-          } catch (error) { state.failed = true; fail(state.session, 'capture', error) }
+          } catch (error) {
+            state.failed = true
+            state.captureFailure = reason(error)
+            fail(state.session, 'capture', error)
+          }
         }
       } finally { state.work = null }
     }))
@@ -349,7 +391,8 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
   ctx.on('agent/created', ({ agent }) => {
     const { session } = agent
     if (disposing || !isDshRoot(session)) return
-    const state = { session, turn: null, through: -1, feedbackThrough: -1, pending: false, failed: false, work: null }
+    const state = { session, turn: null, through: -1, feedbackThrough: -1, pending: false, failed: false, work: null,
+      admitting: false, revision: null, capturedThrough: null, captureFailure: null }
     if (active.has(session.id)) throw new Error('duplicate DSH root session')
     active.set(session.id, state)
     agent.ctx.systemPrompt.context({ name: section, required: true, interpolate: false, order: -10,
@@ -361,6 +404,7 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
     const state = active.get(agent.session.id)
     if (!state || state.session !== agent.session || disposing) return { kind: 'reject' }
     if (state.turn?.number === turn) return next()
+    state.admitting = true
     state.labelBlocked = true
     try {
       const input = messages.filter(m => m.source?.kind === 'user')
@@ -396,9 +440,12 @@ export function mountSingleIndividual(ctx, cfg, dir, client) {
       signal?.throwIfAborted()
       try { await writeProfile(individualId, generated.text) } catch { /* display cache only; admission does not depend on it */ }
       state.turn = { number: turn, start: start.seq, generated }
+      const revision = revisionOf(generated.text)
+      state.revision = Number.isSafeInteger(revision) ? revision : null
       emit('generated', { sessionId: session.id, individualId, turn, individualVersion: route.binding.individualVersion,
         commitVersion: route.binding.commitVersion, ...recall })
     } catch (error) { state.labelBlocked = true; fail(state.session, 'admission', error); return { kind: 'reject' } }
+    finally { state.admitting = false }
     return next()
   })
   ctx.on('session/event', (session, event) => {
