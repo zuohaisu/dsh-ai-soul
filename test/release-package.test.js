@@ -112,7 +112,7 @@ test('npm artifact contains only release-safe package inputs and installs cleanl
         await plugin.apply(ctx, { selfRuntime })
         assert.equal(events.has('agent/created'), true)
         assert.equal(events.has('session/event'), true)
-        assert.equal(events.has('agent/pre-step'), selfRuntime.mode === 'synthetic-single')
+        assert.equal(events.has('agent/pre-step'), true)
         assert.deepEqual(commands, selfRuntime.mode === 'synthetic' ? ['self-runtime-status'] : ['ai-soul-rename'])
       }
     `
