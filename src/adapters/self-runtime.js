@@ -14,6 +14,143 @@ const shallowInside = (parent, child) => {
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
 }
 
+const textParts = message => Array.isArray(message?.content)
+  ? message.content.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text)
+  : []
+const queryFrom = messages => messages.filter(message => message?.source?.kind === 'user')
+  .flatMap(textParts).join(' ').slice(0, 4096)
+
+/** The rules encoding keeps experience entries as one canonical JSON object per line. */
+function experienceEntries(text) {
+  const entries = []
+  for (const match of text.matchAll(/^CONTEXT ".*" => (\{.*\})$/gm)) {
+    let entry
+    try { entry = JSON.parse(match[1]) } catch { continue }
+    if (entry?.source?.kind === 'experience' && typeof entry.source.ref === 'string' && typeof entry.text === 'string') {
+      entries.push({ ref: entry.source.ref, text: entry.text })
+    }
+  }
+  return entries
+}
+
+/** The first turn's claimed messages are in the trusted transcript after a restart. */
+function turnQuery(events, turn) {
+  const start = events.findIndex(event => event?.type === 'turn/start' && event.data?.turn === turn)
+  if (start < 0) return ''
+  const seen = new Map()
+  const add = message => {
+    if (message?.source?.kind !== 'user') return
+    const key = typeof message.id === 'string' ? message.id : hash(JSON.stringify(message.content ?? null))
+    if (!seen.has(key)) seen.set(key, message)
+  }
+  // The first turn's inbox splice precedes its turn start; later turns have their
+  // own splice immediately before their start.
+  for (let i = turn === 1 ? 0 : Math.max(0, start - 1); i < events.length; i++) {
+    const event = events[i]
+    if (i >= start && (event?.type === 'request/header' || event?.type === 'turn/end'
+      || (event?.type === 'turn/start' && i !== start))) break
+    if (event?.type === 'agent/inbox/spliced') {
+      const inserted = Array.isArray(event.data?.inserted) ? event.data.inserted : []
+      for (const message of inserted) add(message)
+    } else if (event?.type === 'user/message') add(event.data)
+  }
+  return queryFrom([...seen.values()])
+}
+
+function stepQuery(events, start) {
+  let from = start - 1
+  // Keep any splice that arrived after the previous step boundary.
+  while (from > 0 && !['step/end', 'request/header', 'step/start', 'turn/start', 'turn/end', 'assistant/message']
+    .includes(events[from - 1]?.type)) from--
+  const seen = new Map()
+  const add = message => {
+    if (message?.source?.kind !== 'user') return
+    const key = typeof message.id === 'string' ? message.id : hash(JSON.stringify(message.content ?? null))
+    if (!seen.has(key)) seen.set(key, message)
+  }
+  for (let i = from; i < events.length; i++) {
+    const event = events[i]
+    if (i >= start && (event?.type === 'request/header' || event?.type === 'step/end'
+      || event?.type === 'turn/end' || (event?.type === 'step/start' && i !== start)
+      || (event?.type === 'turn/start' && i !== start))) break
+    if (event?.type === 'agent/inbox/spliced') {
+      const inserted = Array.isArray(event.data?.inserted) ? event.data.inserted : []
+      for (const message of inserted) add(message)
+    } else if (event?.type === 'user/message') add(event.data)
+  }
+  return queryFrom([...seen.values()])
+}
+
+function firstRuntimeSection(events) {
+  let turn = null
+  for (let index = 0; index < events.length; index++) {
+    const event = events[index]
+    if (event?.type === 'turn/start' && Number.isSafeInteger(event.data?.turn)) turn = event.data.turn
+    if (event?.type !== 'user/message' || event.data?.source?.kind !== 'runtime-context') continue
+    const contributed = Array.isArray(event.data.source.sections)
+      ? event.data.source.sections.find(candidate => candidate?.name === section && typeof candidate.text === 'string') : null
+    if (contributed) return { turn, index, text: contributed.text }
+  }
+  return null
+}
+
+/** A section compiled in a later step of the same turn carries that step's input. */
+function sectionQuery(events, contributed) {
+  if (contributed.turn === null) return ''
+  let step = -1
+  for (let i = 0; i < contributed.index; i++) {
+    const event = events[i]
+    if (event?.type === 'step/start' && event.data?.turn === contributed.turn && Number.isSafeInteger(event.data?.step)) step = i
+  }
+  if (step < 0 || events[step].data.step <= 1) return turnQuery(events, contributed.turn)
+  return stepQuery(events, step)
+}
+
+function persistedQuery(text) {
+  const match = /^Query: ([a-f0-9]{64})$/m.exec(text)
+  return match ? match[1] : null
+}
+
+/** Current compiled context is the authority for whether old entries remain visible. */
+function staleHistory(events, current) {
+  const visible = new Map(experienceEntries(current).map(entry => [entry.ref, entry.text]))
+  for (const event of events) {
+    if (event?.type !== 'user/message' || event.data?.source?.kind !== 'runtime-context') continue
+    const sections = Array.isArray(event.data.source.sections) ? event.data.source.sections : []
+    for (const candidate of sections) {
+      if (candidate?.name !== section || typeof candidate.text !== 'string') continue
+      if (experienceEntries(candidate.text).some(entry => visible.get(entry.ref) !== entry.text)) return true
+    }
+  }
+  return false
+}
+
+/**
+ * Rebuild the query that produced the first persisted section before
+ * re-authorizing it. A persisted section is evidence: a missing or mismatched
+ * query hash refuses recovery. A confirmed empty-query legacy section keeps its
+ * projection; a session without a section (failed before admission) reuses its
+ * first non-empty input.
+ */
+function replayQuery(events) {
+  const contributed = firstRuntimeSection(events)
+  if (contributed) {
+    const input = sectionQuery(events, contributed)
+    const persisted = persistedQuery(contributed.text)
+    if (persisted === null) throw new Error('Self Runtime refuses recovery: persisted context has no query evidence')
+    if (hash(JSON.stringify(input)) === persisted) return input
+    if (hash(JSON.stringify('')) === persisted) return ''
+    throw new Error('Self Runtime refuses recovery: persisted context query does not match the transcript')
+  }
+  const turns = [...new Set(events.filter(event => event?.type === 'turn/start' && Number.isSafeInteger(event.data?.turn))
+    .map(event => event.data.turn))]
+  for (const turn of turns) {
+    const input = turnQuery(events, turn)
+    if (input) return input
+  }
+  return ''
+}
+
 export function validateSelfRuntimeConfig(raw, env = process.env) {
   if (Object.keys(raw).some(k => k !== 'selfRuntime')) throw new TypeError('Self Runtime and legacy Soul settings cannot be combined')
   const cfg = raw.selfRuntime
@@ -118,8 +255,8 @@ export function mountSelfRuntime(ctx, cfg, dir, client) {
     return {
       status: state.failure ? 'failed' : state.through < 0 ? 'pending' : 'captured',
       individualId: state.scope.individualId, commitVersion: state.binding.commitVersion,
-      individualVersion: state.binding.individualVersion, compiledHash: state.generated.hash,
-      deliveryRef: state.generated.deliveryRef, admittedSeq: state.admittedSeq,
+      individualVersion: state.binding.individualVersion, compiledHash: state.generated?.hash ?? null,
+      deliveryRef: state.generated?.deliveryRef ?? null, admittedSeq: state.admittedSeq,
       providerDelivery: 'unobserved', modelUse: 'unverified', capturedThrough: state.through,
       observations: state.count, failure: state.failure,
     }
@@ -127,6 +264,9 @@ export function mountSelfRuntime(ctx, cfg, dir, client) {
 
   function notify(state) {
     state.pending = true
+    // A fresh session compiles from its first real user input in `agent/pre-step`.
+    // Until then nothing may be captured or reported as admitted.
+    if (!state.generated) return
     if (state.work) return
     state.work = yieldToHost().then(async () => {
       try {
@@ -169,14 +309,69 @@ export function mountSelfRuntime(ctx, cfg, dir, client) {
       || !['getContext', 'appendObservations'].every(cap => binding.capabilities?.includes(cap))) throw new Error('Self Runtime requires an authorized read/write binding')
     const claim = { identity, handle: binding.handle, commitVersion: binding.commitVersion, individualVersion: binding.individualVersion, recallVersion: binding.recallVersion }
     if (prior && JSON.stringify(prior) !== JSON.stringify(claim)) throw new Error('Self Runtime pinned binding changed on restore')
-    const generated = compiledContext(await client.getContext(binding.handle, '', budget), binding, scope.individualId)
+    // Reattaching rebuilds the first turn's original query from the trusted
+    // transcript and re-authorizes it on the pinned binding. A new root compiles
+    // only after its first real user input, before the first provider dispatch.
+    const query = prior ? replayQuery(initial) : null
+    const generated = prior ? compiledContext(await client.getContext(binding.handle, query, budget), binding, scope.individualId) : null
     await recordBinding(dir, path, claim)
     if (stopping) throw new Error('Self Runtime adapter is stopping')
-    agent.ctx.systemPrompt.context({ name: section, required: true, interpolate: false, order: -10, text: () => generated.text })
-    const state = { session, scope: { ...scope, individualVersion: binding.individualVersion }, binding, generated, count: 0, through: -1, admittedSeq: null, failure: null, pending: false, work: null }
+    const state = { session, scope: { ...scope, individualVersion: binding.individualVersion }, binding, query, generated,
+      admission: null, count: 0, through: -1, admittedSeq: null, failure: null, pending: false, work: null }
+    agent.ctx.systemPrompt.context({ name: section, required: true, interpolate: false, order: -10, text: () => state.generated?.text ?? '' })
     active.set(session.id, state)
-    emit(ctx, 'generated', { sessionId: session.id, ...status(state) })
+    if (generated) emit(ctx, 'generated', { sessionId: session.id, ...status(state) })
     notify(state)
+  })
+
+  ctx.on('agent/pre-step', async ({ agent, messages, turn, signal }, next) => {
+    if (stopping || !isDshRoot(agent.session)) return next()
+    const state = active.get(agent.session.id)
+    if (!state || state.session !== agent.session) return { kind: 'reject' }
+    // Re-authorize every dispatch independently of the pinned display context.
+    // The old runtime-context sections travel with the transcript; their entries
+    // must still be selected, byte-for-byte, by the current Runtime compile.
+    if (state.generated && state.query !== null) {
+      let current
+      try {
+        current = compiledContext(await client.getContext(state.binding.handle, state.query, budget), state.binding, state.scope.individualId)
+      } catch {
+        state.failure = 'Self Runtime refuses dispatch: current authorization could not be confirmed'
+        emit(ctx, 'failure', { sessionId: state.session.id, status: 'failed', phase: 'reauthorization', reason: state.failure })
+        return { kind: 'reject' }
+      }
+      if (staleHistory(state.session.snapshotEvents(), current.text)) {
+        state.failure = 'Self Runtime refuses dispatch: persisted context is no longer confirmed by the current Runtime'
+        emit(ctx, 'failure', { sessionId: state.session.id, status: 'failed', phase: 'reauthorization', reason: state.failure })
+        return { kind: 'reject' }
+      }
+    }
+    if (state.generated) return next()
+    if (state.admission) {
+      try { await state.admission } catch { return { kind: 'reject' } }
+      return state.generated ? next() : { kind: 'reject' }
+    }
+    const input = messages.filter(m => m.source?.kind === 'user')
+    const query = queryFrom(input)
+    // No human input means this step has nothing to recall; keep waiting for the
+    // first real user message instead of compiling an empty query.
+    if (!query) return next()
+    state.admission = (async () => {
+      signal?.throwIfAborted()
+      const compiled = compiledContext(await client.getContext(state.binding.handle, query, budget), state.binding, state.scope.individualId)
+      if (stopping) throw new Error('Self Runtime adapter is stopping')
+      state.query = query
+      state.generated = compiled
+      emit(ctx, 'generated', { sessionId: state.session.id, turn, ...status(state) })
+      notify(state)
+    })()
+    try { await state.admission } catch {
+      // SDK errors may include credentials or host paths; only the static
+      // refusal is surfaced. The turn is rejected before provider dispatch.
+      console.error('[dsh-ai-soul] Self Runtime context admission failed; no provider dispatch')
+      return { kind: 'reject' }
+    } finally { state.admission = null }
+    return next()
   })
 
   ctx.on('session/event', (session) => {
